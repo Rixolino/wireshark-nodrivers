@@ -14,7 +14,39 @@ without a kernel component: Windows does not provide that to ordinary user
 processes.  If you need that, Npcap remains the supported solution.
 
 
-1. Using the "pktmondump" extcap (no driver, no administrator rights)
+0. Using the "proxydump" extcap (live capture, no driver, no admin)
+---------------------------------------------------------------------
+
+proxydump is an extcap that listens on the loopback interface as a
+SOCKS5 or HTTP CONNECT proxy and captures the TCP connections that
+applications make through it, live.  This needs neither a capture
+driver nor administrator rights: opening ordinary TCP sockets to
+127.0.0.1 and to a destination is allowed for every user, whereas
+opening a raw socket (SIO_RCVALL / SOCK_RAW), starting pktmon or
+enabling an ETW session all require an elevated token on Windows
+(verified: a non-elevated process gets WSAEACCES "accesso negato"
+from all three).
+
+  * Capture > Interfaces > "SOCKS5 proxy capture (no driver, no admin)".
+  * Note the listen port (default 1080).
+  * Point an application at the proxy, e.g. a browser's SOCKS5 proxy
+    setting "127.0.0.1 / 1080", or:  curl --socks5-hostname 127.0.0.1:1080 https://example.org/
+  * Every connection through the proxy appears in Wireshark as
+    synthesised IP/TCP packets (LINKTYPE_RAW): SYN/SYN-ACK/ACK, data
+    segments with correct sequence numbers and checksums, FIN teardown.
+    The client side carries this host's real address and ephemeral port,
+    because those are the endpoints of the upstream socket.
+
+Limitations, honestly: only traffic an application explicitly sends
+through the proxy is captured (nothing promiscuous, no other hosts,
+no traffic of applications that ignore proxy settings), only TCP
+CONNECT is supported (SOCKS5 BIND and UDP ASSOCIATE are refused),
+and TLS stays encrypted on the wire - use the application's own
+keylog file if you need the plaintext.  If you need everything on
+an interface, Npcap is the supported solution.
+
+
+1. Using the "pktmondump" extcap (no driver; reading needs no admin)
 ---------------------------------------------------------------------
 
 pktmondump is an extcap interface shipped with Wireshark for Windows.  It
@@ -81,7 +113,8 @@ This is the simplest driver-free option when a capture file already exists.
 Build notes
 -----------
 
-BUILD_pktmondump and BUILD_etwdump default to ON on Windows.  pktmondump
+BUILD_pktmondump, BUILD_etwdump and BUILD_proxydump default to ON (Windows
+for the first two; proxydump is portable).  pktmondump
 requires pktmon.exe, which is part of Windows 10 version 1809 and later.
 The extcap executables are installed in the "extcap" subdirectory next to
 Wireshark and are discovered automatically; no registry entry or service

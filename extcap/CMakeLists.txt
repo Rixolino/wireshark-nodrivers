@@ -328,6 +328,27 @@ if(BUILD_pktmondump AND WIN32)
 	add_dependencies(extcaps pktmondump)
 endif()
 
+if(BUILD_proxydump)
+	set(proxydump_LIBS
+		extcap-base
+		wsutil
+		writecap
+		wireshark_flavor-obj
+		${CMAKE_DL_LIBS}
+		${SOCKET_LIBRARY}
+	)
+	set(proxydump_FILES
+		proxydump.c
+	)
+
+	set_executable_resources(proxydump "Proxydump")
+	add_executable(proxydump ${proxydump_FILES})
+	set_extcap_executable_properties(proxydump)
+	target_link_libraries(proxydump ${proxydump_LIBS})
+	install(TARGETS proxydump RUNTIME DESTINATION ${EXTCAP_INSTALL_LIBDIR})
+	add_dependencies(extcaps proxydump)
+endif()
+
 if(BUILD_sdjournal AND SYSTEMD_FOUND)
 	set(sdjournal_LIBS
 		extcap-base

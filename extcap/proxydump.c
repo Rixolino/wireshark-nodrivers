@@ -1,0 +1,1441 @@
+/* proxydump.c
+ * proxydump is an extcap that captures TCP traffic through a local
+ * SOCKS5 / HTTP CONNECT proxy listening on the loopback interface.
+ *
+ * Unlike the traditional capture path it needs neither the Npcap
+ * driver nor administrator privileges: on Windows a standard user
+ * process may open ordinary TCP sockets to 127.0.0.1 and to any
+ * destination, whereas opening a raw socket, starting pktmon or
+ * enabling an ETW session all require an elevated token.  The
+ * traffic that is captured is exactly the traffic that applications
+ * send through this proxy (for example a browser configured with a
+ * SOCKS5 proxy of 127.0.0.1:<port>, or curl --socks5-hostname), so it
+ * is not a promiscuous capture of other hosts' traffic.
+ *
+ * For every proxied connection proxydump synthesises the IP/TCP
+ * packets (SYN/SYN-ACK/ACK handshake, data segments with correct
+ * sequence numbers and checksums, FIN teardown) and writes them as
+ * LINKTYPE_RAW packets to the extcap fifo, so the result dissects
+ * like a normal capture in Wireshark.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "config.h"
+#define WS_LOG_DOMAIN "proxydump"
+
+/* Include socket.h (and thus windows.h) first and drop the
+ * "interface" macro it defines, so that extcap-base.h, which uses
+ * "interface" as an identifier, can be included afterwards. */
+#include <wsutil/socket.h>
+#ifdef interface
+#undef interface
+#endif
+
+#include <extcap/extcap-base.h>
+
+#include <wsutil/cmdarg_err.h>
+#include <wsutil/filesystem.h>
+#include <wsutil/privileges.h>
+#include <wsutil/strtoi.h>
+#include <wsutil/ws_pipe.h>
+#include <wsutil/socket.h>
+#include <wsutil/wslog.h>
+#include <wsutil/pint.h>
+#include <writecap/pcapio.h>
+#include <app/application_flavor.h>
+
+#include <glib.h>
+#include <errno.h>
+#include <string.h>
+
+#ifndef SHUT_WR
+#ifdef _WIN32
+#define SHUT_WR SD_SEND
+#else
+#define SHUT_WR 1
+#endif
+#endif
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#define PROXYDUMP_EXTCAP_INTERFACE "proxydump"
+#define PROXYDUMP_VERSION_MAJOR "1"
+#define PROXYDUMP_VERSION_MINOR "0"
+#define PROXYDUMP_VERSION_RELEASE "0"
+
+/* LINKTYPE_RAW: packets start with the IP header. */
+#define PROXYDUMP_DLT 101
+#define PROXYDUMP_DEFAULT_PORT 1080
+#define PROXYDUMP_DEFAULT_BIND "127.0.0.1"
+#define PROXYDUMP_SNAPLEN 65535
+#define PROXYDUMP_SEGMENT_SIZE 1460
+#define PROXYDUMP_IO_SIZE 16384
+#define PROXYDUMP_MAX_HEADER 16384
+/* Stop reading from a side whose output queue grows beyond this. */
+#define PROXYDUMP_MAX_QUEUE 262144
+
+/* TCP flags */
+#define TCP_FIN 0x01
+#define TCP_SYN 0x02
+#define TCP_RST 0x04
+#define TCP_PSH 0x08
+#define TCP_ACK 0x10
+
+enum {
+    EXTCAP_BASE_OPTIONS_ENUM,
+    OPT_HELP,
+    OPT_VERSION,
+    OPT_PORT,
+    OPT_BIND
+};
+
+static const struct ws_option longopts[] = {
+    EXTCAP_BASE_OPTIONS,
+    { "help",    ws_no_argument,       NULL, OPT_HELP },
+    { "version", ws_no_argument,       NULL, OPT_VERSION },
+    { "port",    ws_required_argument, NULL, OPT_PORT },
+    { "bind",    ws_required_argument, NULL, OPT_BIND },
+    { 0, 0, 0, 0 }
+};
+
+typedef enum {
+    CONN_GREETING,   /* waiting for SOCKS5 greeting or HTTP CONNECT */
+    CONN_REQUEST,    /* SOCKS5 greeting consumed, waiting for the request */
+    CONN_CONNECTING, /* upstream connect() in progress */
+    CONN_RELAY,      /* established, relaying data */
+    CONN_FAILED      /* reply queued, close once flushed */
+} conn_state_t;
+
+typedef struct conn {
+    socket_handle_t client_sock;
+    socket_handle_t upstream_sock;
+
+    conn_state_t state;
+    bool http_mode;
+
+    /* Handshake staging buffer (client -> us, not yet relayed). */
+    GByteArray *inbuf;
+
+    /* Queues of bytes still to send, with consumed offsets. */
+    GByteArray *to_client;
+    gsize to_client_off;
+    GByteArray *to_upstream;
+    gsize to_upstream_off;
+
+    bool client_eof;
+    bool upstream_eof;
+    bool upstream_shutdown; /* shutdown(SHUT_WR) already done */
+    bool client_shutdown;
+    bool dead;
+
+    /* Endpoint addresses, as seen on the upstream socket. */
+    struct sockaddr_storage local_addr;  /* our address towards the server */
+    struct sockaddr_storage remote_addr; /* the server */
+
+    /* Synthesised TCP state. */
+    uint32_t client_seq; /* next seq, client -> server */
+    uint32_t server_seq; /* next seq, server -> client */
+    uint16_t ip_id;
+} conn_t;
+
+static ws_cwstream *dump_fp;
+static uint64_t dump_bytes_written;
+static int dump_err;
+
+static void
+help(extcap_parameters *extcap_conf)
+{
+    extcap_help_print(extcap_conf);
+}
+
+static int
+list_config(const char *interface)
+{
+    unsigned inc = 0;
+
+    if (!interface) {
+        ws_warning("No interface specified.");
+        return EXIT_FAILURE;
+    }
+    if (g_strcmp0(interface, PROXYDUMP_EXTCAP_INTERFACE)) {
+        ws_warning("Interface must be %s", PROXYDUMP_EXTCAP_INTERFACE);
+        return EXIT_FAILURE;
+    }
+
+    printf("arg {number=%u}{call=--port}{display=Proxy listen port}"
+        "{type=unsigned}{range=1,65535}{default=%u}"
+        "{tooltip=Loopback port applications use as their SOCKS5/HTTP proxy}"
+        "{group=Capture}\n", inc++, PROXYDUMP_DEFAULT_PORT);
+    printf("arg {number=%u}{call=--bind}{display=Listen address}"
+        "{type=string}{default=%s}"
+        "{tooltip=Address to listen on. Loopback only is recommended}"
+        "{group=Capture}\n", inc++, PROXYDUMP_DEFAULT_BIND);
+
+    extcap_config_debug(&inc);
+    return EXIT_SUCCESS;
+}
+
+/* ---------------------------------------------------------------- */
+/* Small socket helpers                                              */
+/* ---------------------------------------------------------------- */
+
+#ifdef _WIN32
+#define sock_errno() WSAGetLastError()
+#define ERR_WOULDBLOCK WSAEWOULDBLOCK
+#define ERR_INPROGRESS WSAEINPROGRESS
+#define ERR_CONNREFUSED WSAECONNREFUSED
+#else
+#define sock_errno() errno
+#define ERR_WOULDBLOCK EAGAIN
+#define ERR_INPROGRESS EINPROGRESS
+#define ERR_CONNREFUSED ECONNREFUSED
+#endif
+
+static bool
+sock_would_block(void)
+{
+    int err = sock_errno();
+    return err == ERR_WOULDBLOCK || err == ERR_INPROGRESS;
+}
+
+static bool
+set_nonblocking(socket_handle_t sock)
+{
+#ifdef _WIN32
+    unsigned long nonblocking = 1;
+    return ioctlsocket(sock, FIONBIO, &nonblocking) == 0;
+#else
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0)
+        return false;
+    return fcntl(sock, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+static void
+queue_bytes(GByteArray *queue, gsize *off, const uint8_t *data, gsize len)
+{
+    if (*off > 0) {
+        /* Drop the already-sent prefix so the queue stays small. */
+        gsize remaining = queue->len - *off;
+        if (remaining > 0)
+            memmove(queue->data, queue->data + *off, remaining);
+        g_byte_array_set_size(queue, (guint)remaining);
+        *off = 0;
+    }
+    g_byte_array_append(queue, data, (guint)len);
+}
+
+static gsize
+queue_pending(const GByteArray *queue, gsize off)
+{
+    return queue->len - off;
+}
+
+/* Try to send queued bytes; returns false on a hard error. */
+static bool
+flush_queue(socket_handle_t sock, GByteArray *queue, gsize *off)
+{
+    while (queue_pending(queue, *off) > 0) {
+        int sent = send(sock, (const char *)queue->data + *off,
+                        (int)queue_pending(queue, *off), 0);
+        if (sent > 0) {
+            *off += (gsize)sent;
+            continue;
+        }
+        if (sent == 0)
+            return true;
+        if (sock_would_block())
+            return true;
+        return false;
+    }
+    g_byte_array_set_size(queue, 0);
+    *off = 0;
+    return true;
+}
+
+/* ---------------------------------------------------------------- */
+/* Synthesised IP/TCP packets                                        */
+/* ---------------------------------------------------------------- */
+
+static uint32_t
+cksum_add(uint32_t sum, const uint8_t *data, gsize len)
+{
+    while (len >= 2) {
+        sum += ((uint32_t)data[0] << 8) | data[1];
+        data += 2;
+        len -= 2;
+    }
+    if (len == 1)
+        sum += (uint32_t)data[0] << 8;
+    return sum;
+}
+
+static uint16_t
+cksum_finish(uint32_t sum)
+{
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static void
+addr_to_bytes(const struct sockaddr_storage *addr, uint8_t *buf16, uint16_t *port)
+{
+    memset(buf16, 0, 16);
+    if (addr->ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        memcpy(buf16, &sin->sin_addr, 4);
+        *port = ntohs(sin->sin_port);
+    } else {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+        memcpy(buf16, &sin6->sin6_addr, 16);
+        *port = ntohs(sin6->sin6_port);
+    }
+}
+
+/*
+ * Build one IP/TCP packet and write it to the pcapng fifo.
+ * src/dst are the endpoints as seen on the upstream socket, so the
+ * client side appears with this host's real address and the
+ * ephemeral port instead of 127.0.0.1.
+ */
+static bool
+emit_tcp(conn_t *conn, bool outbound,
+         const struct sockaddr_storage *src, const struct sockaddr_storage *dst,
+         uint32_t seq, uint32_t ack, uint8_t flags,
+         const uint8_t *payload, uint32_t payload_len)
+{
+    const bool is_v4 = (src->ss_family == AF_INET);
+    const uint32_t ip_hlen = is_v4 ? 20 : 40;
+    const uint32_t tcp_hlen = 20;
+    uint32_t total_len = ip_hlen + tcp_hlen + payload_len;
+    uint8_t *pkt = g_try_new0(uint8_t, total_len);
+    uint8_t srcb[16], dstb[16];
+    uint16_t sport, dport;
+    uint32_t sum;
+    int64_t now_us;
+    bool ok;
+
+    if (pkt == NULL)
+        return false;
+    addr_to_bytes(src, srcb, &sport);
+    addr_to_bytes(dst, dstb, &dport);
+
+    uint8_t *ip = pkt;
+    if (is_v4) {
+        ip[0] = 0x45; /* version 4, IHL 5 */
+        ip[1] = 0;    /* DSCP/ECN */
+        phtonu16(ip + 2, (uint16_t)total_len);
+        phtonu16(ip + 4, conn->ip_id++);
+        phtonu16(ip + 6, 0x4000); /* DF set, no fragment offset */
+        ip[8] = 64;               /* TTL */
+        ip[9] = 6;                /* TCP */
+        memcpy(ip + 12, srcb, 4);
+        memcpy(ip + 16, dstb, 4);
+        phtonu16(ip + 10, cksum_finish(cksum_add(0, ip, 20)));
+    } else {
+        ip[0] = 0x60; /* version 6 */
+        phtonu16(ip + 4, (uint16_t)(tcp_hlen + payload_len));
+        ip[6] = 6; /* next header: TCP */
+        ip[7] = 64; /* hop limit */
+        memcpy(ip + 8, srcb, 16);
+        memcpy(ip + 24, dstb, 16);
+    }
+
+    uint8_t *tcp = ip + ip_hlen;
+    phtonu16(tcp + 0, sport);
+    phtonu16(tcp + 2, dport);
+    phtonu32(tcp + 4, seq);
+    phtonu32(tcp + 8, ack);
+    tcp[12] = 5 << 4; /* data offset, no options */
+    tcp[13] = flags;
+    phtonu16(tcp + 14, 65535); /* window */
+    /* checksum and urgent pointer stay zero for now */
+    if (payload_len > 0)
+        memcpy(tcp + tcp_hlen, payload, payload_len);
+
+    /* TCP checksum with the pseudo-header. */
+    sum = 0;
+    if (is_v4) {
+        sum = cksum_add(sum, srcb, 4);
+        sum = cksum_add(sum, dstb, 4);
+        sum += 6;
+        sum += (uint16_t)(tcp_hlen + payload_len);
+    } else {
+        sum = cksum_add(sum, srcb, 16);
+        sum = cksum_add(sum, dstb, 16);
+        sum += (uint16_t)(tcp_hlen + payload_len);
+        sum += 6;
+    }
+    sum = cksum_add(sum, tcp, tcp_hlen + payload_len);
+    phtonu16(tcp + 16, cksum_finish(sum));
+
+    now_us = g_get_real_time();
+    /* IDB tsresol is 6 (microseconds), so ts_mul must be 10^6:
+     * the writer computes timestamp = sec * ts_mul + usec. */
+    ok = pcapng_write_enhanced_packet_block(dump_fp, NULL,
+                                            (time_t)(now_us / 1000000),
+                                            (uint32_t)(now_us % 1000000),
+                                            total_len, total_len, 0, 1000000,
+                                            pkt, outbound ? 1 : 0,
+                                            NULL, 0,
+                                            &dump_bytes_written, &dump_err);
+    if (ok)
+        ws_cwstream_flush(dump_fp, &dump_err);
+    g_free(pkt);
+    return ok;
+}
+
+/* client -> server segment (outbound on the real interface) */
+static bool
+emit_client_data(conn_t *conn, uint8_t flags, const uint8_t *data, uint32_t len)
+{
+    return emit_tcp(conn, true, &conn->local_addr, &conn->remote_addr,
+                    conn->client_seq, conn->server_seq, flags, data, len);
+}
+
+/* server -> client segment (inbound) */
+static bool
+emit_server_data(conn_t *conn, uint8_t flags, const uint8_t *data, uint32_t len)
+{
+    return emit_tcp(conn, false, &conn->remote_addr, &conn->local_addr,
+                    conn->server_seq, conn->client_seq, flags, data, len);
+}
+
+/* Emit payload in MTU-sized segments, per the relay direction. */
+static void
+emit_payload(conn_t *conn, bool from_client, const uint8_t *data, uint32_t len)
+{
+    while (len > 0) {
+        uint32_t chunk = len > PROXYDUMP_SEGMENT_SIZE ?
+            PROXYDUMP_SEGMENT_SIZE : len;
+        uint8_t flags = TCP_PSH | TCP_ACK;
+        if (from_client) {
+            emit_client_data(conn, flags, data, chunk);
+            conn->client_seq += chunk;
+        } else {
+            emit_server_data(conn, flags, data, chunk);
+            conn->server_seq += chunk;
+        }
+        data += chunk;
+        len -= chunk;
+    }
+}
+
+/* ---------------------------------------------------------------- */
+/* Connection handling                                               */
+/* ---------------------------------------------------------------- */
+
+static conn_t *
+conn_new(socket_handle_t client_sock)
+{
+    conn_t *conn = g_new0(conn_t, 1);
+
+    conn->client_sock = client_sock;
+    conn->upstream_sock = INVALID_SOCKET;
+    conn->state = CONN_GREETING;
+    conn->inbuf = g_byte_array_new();
+    conn->to_client = g_byte_array_new();
+    conn->to_upstream = g_byte_array_new();
+    /* Random initial sequence numbers, like a real TCP stack. */
+    conn->client_seq = (uint32_t)g_random_int();
+    conn->server_seq = (uint32_t)g_random_int();
+    return conn;
+}
+
+static void
+conn_free(conn_t *conn)
+{
+    if (conn->client_sock != INVALID_SOCKET)
+        closesocket(conn->client_sock);
+    if (conn->upstream_sock != INVALID_SOCKET)
+        closesocket(conn->upstream_sock);
+    g_byte_array_free(conn->inbuf, true);
+    g_byte_array_free(conn->to_client, true);
+    g_byte_array_free(conn->to_upstream, true);
+    g_free(conn);
+}
+
+/* Remember our own address/port towards the server, SYN first. */
+static void
+conn_fill_local_addr(conn_t *conn)
+{
+    socklen_t len = sizeof(conn->local_addr);
+
+    memset(&conn->local_addr, 0, sizeof(conn->local_addr));
+    if (getsockname(conn->upstream_sock,
+                    (struct sockaddr *)&conn->local_addr, &len) != 0) {
+        /* Fall back to the loopback address of the same family. */
+        if (conn->remote_addr.ss_family == AF_INET6)
+            inet_pton(AF_INET6, "::1",
+                      &((struct sockaddr_in6 *)&conn->local_addr)->sin6_addr);
+        else
+            inet_pton(AF_INET, "127.0.0.1",
+                      &((struct sockaddr_in *)&conn->local_addr)->sin_addr);
+        conn->local_addr.ss_family = conn->remote_addr.ss_family;
+    }
+}
+
+static void
+conn_socks_reply(conn_t *conn, uint8_t rep)
+{
+    uint8_t reply[22]; /* worst case: IPv6 reply is 4 + 16 + 2 bytes */
+    uint8_t addr[16];
+    uint16_t port;
+    gsize reply_len;
+
+    if (rep == 0) {
+        /* Report the address the client can reach us at.  port is
+         * in host order here, so store it in network order. */
+        uint16_t port_be;
+        addr_to_bytes(&conn->local_addr, addr, &port);
+        port_be = htons(port);
+        if (conn->local_addr.ss_family == AF_INET) {
+            reply[0] = 5; reply[1] = rep; reply[2] = 0; reply[3] = 1;
+            memcpy(reply + 4, addr, 4);
+            memcpy(reply + 8, &port_be, 2);
+            reply_len = 10;
+        } else {
+            reply[0] = 5; reply[1] = rep; reply[2] = 0; reply[3] = 4;
+            memcpy(reply + 4, addr, 16);
+            memcpy(reply + 20, &port_be, 2);
+            reply_len = 22;
+        }
+    } else {
+        reply[0] = 5; reply[1] = rep; reply[2] = 0; reply[3] = 1;
+        memset(reply + 4, 0, 4);
+        reply[8] = reply[9] = 0;
+        reply_len = 10;
+    }
+    queue_bytes(conn->to_client, &conn->to_client_off, reply, reply_len);
+}
+
+static void
+conn_http_reply(conn_t *conn, bool ok)
+{
+    static const char ok_reply[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
+    static const char fail_reply[] =
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+    const char *reply = ok ? ok_reply : fail_reply;
+
+    queue_bytes(conn->to_client, &conn->to_client_off,
+                (const uint8_t *)reply, strlen(reply));
+}
+
+/*
+ * Start connecting to conn->remote_addr (already resolved).
+ * Leaves the socket non-blocking in CONN_CONNECTING, or moves
+ * straight to CONN_RELAY/failed handling on immediate completion.
+ */
+static void
+conn_start_connect(conn_t *conn)
+{
+    int family = conn->remote_addr.ss_family == AF_INET6 ? AF_INET6 : AF_INET;
+    socklen_t addrlen = family == AF_INET6 ?
+        sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+
+    conn->upstream_sock = socket(family, SOCK_STREAM, IPPROTO_TCP);
+    if (conn->upstream_sock == INVALID_SOCKET) {
+        conn->state = CONN_FAILED;
+        if (conn->http_mode)
+            conn_http_reply(conn, false);
+        else
+            conn_socks_reply(conn, 4);
+        return;
+    }
+    set_nonblocking(conn->upstream_sock);
+
+    /* Bind an ephemeral port first so that getsockname() reports
+     * the real local endpoint once connect() has been initiated. */
+    memset(&conn->local_addr, 0, sizeof(conn->local_addr));
+    conn->local_addr.ss_family = family;
+    if (family == AF_INET6)
+        ((struct sockaddr_in6 *)&conn->local_addr)->sin6_addr = in6addr_any;
+    if (bind(conn->upstream_sock, (struct sockaddr *)&conn->local_addr,
+             (socklen_t)addrlen) != 0) {
+        closesocket(conn->upstream_sock);
+        conn->upstream_sock = INVALID_SOCKET;
+        conn->state = CONN_FAILED;
+        if (conn->http_mode)
+            conn_http_reply(conn, false);
+        else
+            conn_socks_reply(conn, 4);
+        return;
+    }
+
+    int connect_result = connect(conn->upstream_sock,
+                                 (struct sockaddr *)&conn->remote_addr, addrlen);
+    int connect_err = sock_errno();
+    conn_fill_local_addr(conn);
+
+    /* The SYN the client stack would have sent. */
+    emit_client_data(conn, TCP_SYN, NULL, 0);
+    conn->client_seq += 1;
+
+    if (connect_result == 0) {
+        /* Connected immediately: finish the handshake inline. */
+        emit_server_data(conn, TCP_SYN | TCP_ACK, NULL, 0);
+        conn->server_seq += 1;
+        emit_client_data(conn, TCP_ACK, NULL, 0);
+        conn->state = CONN_RELAY;
+        if (conn->http_mode)
+            conn_http_reply(conn, true);
+        else
+            conn_socks_reply(conn, 0);
+        if (conn->inbuf->len > 0) {
+            emit_payload(conn, true, conn->inbuf->data, conn->inbuf->len);
+            queue_bytes(conn->to_upstream, &conn->to_upstream_off,
+                        conn->inbuf->data, conn->inbuf->len);
+            g_byte_array_set_size(conn->inbuf, 0);
+        }
+        return;
+    }
+    if (connect_result != 0 && (connect_err == ERR_WOULDBLOCK ||
+                                connect_err == ERR_INPROGRESS)) {
+        conn->state = CONN_CONNECTING;
+        return;
+    }
+
+    /* Immediate failure (e.g. ECONNREFUSED). */
+    emit_server_data(conn, TCP_RST | TCP_ACK, NULL, 0);
+    closesocket(conn->upstream_sock);
+    conn->upstream_sock = INVALID_SOCKET;
+    conn->state = CONN_FAILED;
+    if (conn->http_mode)
+        conn_http_reply(conn, false);
+    else
+        conn_socks_reply(conn, connect_err == ERR_CONNREFUSED ? 5 : 4);
+}
+
+/* Finish a pending connect whose socket became writable. */
+static void
+conn_finish_connect(conn_t *conn)
+{
+    int err = 0;
+    socklen_t len = sizeof(err);
+
+    if (getsockopt(conn->upstream_sock, SOL_SOCKET, SO_ERROR,
+                   (char *)&err, &len) != 0 || err != 0) {
+        /* RST answering our SYN, then the SOCKS/HTTP failure reply. */
+        conn_fill_local_addr(conn);
+        emit_server_data(conn, TCP_RST | TCP_ACK, NULL, 0);
+        closesocket(conn->upstream_sock);
+        conn->upstream_sock = INVALID_SOCKET;
+        conn->state = CONN_FAILED;
+#ifdef _WIN32
+        if (conn->http_mode)
+            conn_http_reply(conn, false);
+        else
+            conn_socks_reply(conn, err == WSAECONNREFUSED ? 5 : 4);
+#else
+        if (conn->http_mode)
+            conn_http_reply(conn, false);
+        else
+            conn_socks_reply(conn, err == ECONNREFUSED ? 5 : 4);
+#endif
+        return;
+    }
+
+    conn_fill_local_addr(conn);
+    emit_server_data(conn, TCP_SYN | TCP_ACK, NULL, 0);
+    conn->server_seq += 1;
+    emit_client_data(conn, TCP_ACK, NULL, 0);
+    conn->state = CONN_RELAY;
+    if (conn->http_mode)
+        conn_http_reply(conn, true);
+    else
+        conn_socks_reply(conn, 0);
+
+    /* Data that arrived together with the request becomes the
+     * first payload segment in each direction. */
+    if (conn->inbuf->len > 0) {
+        emit_payload(conn, true, conn->inbuf->data, conn->inbuf->len);
+        queue_bytes(conn->to_upstream, &conn->to_upstream_off,
+                    conn->inbuf->data, conn->inbuf->len);
+        g_byte_array_set_size(conn->inbuf, 0);
+    }
+}
+
+/* Resolve host (either an IP literal handled by the caller, or a
+ * name) and port into conn->remote_addr.  Returns false on failure.
+ * NOTE: getaddrinfo() blocks; acceptable here because it only runs
+ * once per connection and loopback DNS is normally fast. */
+static bool
+resolve_target(conn_t *conn, const char *host, uint16_t port)
+{
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    char port_str[8];
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    g_snprintf(port_str, sizeof(port_str), "%u", port);
+
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL)
+        return false;
+    memset(&conn->remote_addr, 0, sizeof(conn->remote_addr));
+    memcpy(&conn->remote_addr, res->ai_addr,
+           res->ai_addrlen < sizeof(conn->remote_addr) ?
+               res->ai_addrlen : sizeof(conn->remote_addr));
+    freeaddrinfo(res);
+    return true;
+}
+
+/*
+ * Parse as much of the handshake as the buffered bytes allow.
+ * Returns false if the connection should be dropped at once.
+ */
+static bool
+conn_parse_handshake(conn_t *conn)
+{
+    uint8_t *buf = conn->inbuf->data;
+    guint len = conn->inbuf->len;
+
+    if (conn->state == CONN_FAILED || conn->state == CONN_RELAY)
+        return true;
+    if (len == 0)
+        return true;
+
+    if (conn->state == CONN_GREETING) {
+        if (buf[0] == 0x05) {
+            /* SOCKS5 greeting: VER NMETHODS METHODS... */
+            if (len < 2)
+                return true;
+            if (len < (guint)(2 + buf[1]))
+                return true;
+            /* Only "no authentication" is offered. */
+            uint8_t reply[2] = { 5, 0 };
+            queue_bytes(conn->to_client, &conn->to_client_off, reply, 2);
+            /* Drop the greeting, keep any pipelined request. */
+            gsize rest = len - (2 + buf[1]);
+            if (rest > 0)
+                memmove(buf, buf + (2 + buf[1]), rest);
+            g_byte_array_set_size(conn->inbuf, (guint)rest);
+            /* The request that follows starts with VER=5 too, so it
+             * must be parsed in the request state, not here. */
+            conn->state = CONN_REQUEST;
+            return conn_parse_handshake(conn);
+        }
+        if (buf[0] >= 'A' && buf[0] <= 'Z') {
+            /* HTTP proxy request (CONNECT for HTTPS, or a plain
+             * method with an absolute URI for HTTP, as browsers send
+             * when configured with an HTTP proxy).  Wait for the
+             * end of the header block. */
+            conn->http_mode = true;
+            char *hdr_end = NULL;
+            if (len >= 4) {
+                /* Search for "\r\n\r\n", tolerating "\n\n". */
+                char *text = (char *)g_memdup2(buf, len + 1);
+                text[len] = '\0';
+                char *p = strstr(text, "\r\n\r\n");
+                if (p != NULL)
+                    hdr_end = p + 4;
+                else if ((p = strstr(text, "\n\n")) != NULL)
+                    hdr_end = p + 2;
+                if (hdr_end != NULL) {
+                    char *line_end = strstr(text, "\r\n");
+                    char hostport[512];
+                    char *method_end, *space2;
+                    bool ok = false;
+                    bool rewrite_http = false;
+                    char method[16] = "";
+                    char path[2048] = "/";
+
+                    if (line_end != NULL)
+                        *line_end = '\0';
+                    method_end = strchr(text, ' ');
+                    space2 = method_end ? strchr(method_end + 1, ' ') : NULL;
+                    if (method_end != NULL && space2 != NULL &&
+                        (gsize)(space2 - (method_end + 1)) < sizeof(hostport)) {
+                        memcpy(hostport, method_end + 1,
+                               (gsize)(space2 - (method_end + 1)));
+                        hostport[space2 - (method_end + 1)] = '\0';
+                        if (strncmp(text, "CONNECT ", 8) == 0) {
+                            /* host:port, or [ipv6]:port. */
+                            char *colon = strrchr(hostport, ':');
+                            if (colon != NULL && colon != hostport) {
+                                char *endptr = NULL;
+                                long pnum = strtol(colon + 1, &endptr, 10);
+                                char *h = hostport;
+                                if (*h == '[') {
+                                    h++;
+                                    char *br = strchr(h, ']');
+                                    if (br != NULL)
+                                        *br = '\0';
+                                }
+                                *colon = '\0';
+                                if (*endptr == '\0' && pnum > 0 && pnum < 65536 &&
+                                    resolve_target(conn, h, (uint16_t)pnum))
+                                    ok = true;
+                            }
+                        } else if (method_end != NULL &&
+                                   g_ascii_strncasecmp(hostport, "http://", 7) == 0) {
+                            /* Plain HTTP proxy request:
+                             * METHOD http://host[:port]/path HTTP/x */
+                            char auth[512];
+                            char *slash = strchr(hostport + 7, '/');
+                            gsize auth_len = slash ?
+                                (gsize)(slash - (hostport + 7)) : strlen(hostport + 7);
+
+                            if (slash != NULL &&
+                                (gsize)(slash - hostport) < sizeof(path)) {
+                                g_strlcpy(path, slash == hostport + 7 ? "/" : slash, sizeof(path));
+                                if (slash != hostport + 7)
+                                    g_strlcpy(path, slash, sizeof(path));
+                            }
+                            if (auth_len >= sizeof(auth))
+                                auth_len = sizeof(auth) - 1;
+                            memcpy(auth, hostport + 7, auth_len);
+                            auth[auth_len] = '\0';
+                            char *at = strrchr(auth, '@'); /* strip userinfo */
+                            char *h = at ? at + 1 : auth;
+                            long pnum = 80;
+                            bool port_ok = true;
+                            if (*h == '[') {
+                                char *br = strchr(h, ']');
+                                if (br == NULL) {
+                                    port_ok = false;
+                                } else {
+                                    *br = '\0';
+                                    h++;
+                                    if (br[1] == ':') {
+                                        char *e2 = NULL;
+                                        pnum = strtol(br + 2, &e2, 10);
+                                        if (*e2 != '\0')
+                                            port_ok = false;
+                                    }
+                                }
+                            } else {
+                                char *colon = strrchr(h, ':');
+                                if (colon) {
+                                    char *e2 = NULL;
+                                    *colon = '\0';
+                                    pnum = strtol(colon + 1, &e2, 10);
+                                    if (*e2 != '\0')
+                                        port_ok = false;
+                                }
+                            }
+                            gsize mlen = (gsize)(method_end - text);
+                            if (mlen >= sizeof(method))
+                                mlen = sizeof(method) - 1;
+                            memcpy(method, text, mlen);
+                            method[mlen] = '\0';
+                            if (port_ok && pnum > 0 && pnum < 65536 && *h != '\0' &&
+                                resolve_target(conn, h, (uint16_t)pnum)) {
+                                ok = true;
+                                rewrite_http = true;
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        gsize rest = len - (gsize)(hdr_end - text);
+                        if (rest > 0)
+                            memmove(buf, hdr_end, rest);
+                        g_byte_array_set_size(conn->inbuf, (guint)rest);
+                        g_free(text);
+                    } else if (rewrite_http) {
+                        /* Rewrite "METHOD http://host/path HTTP/x" as
+                         * origin-form "METHOD /path HTTP/1.1", keeping
+                         * the remaining headers and any pipelined body. */
+                        gsize hdr_off = (gsize)(hdr_end - text);
+                        const uint8_t *nl = memchr(buf, '\n', hdr_off);
+                        gsize after_first = nl ? (gsize)(nl - buf) + 1 : hdr_off;
+                        GByteArray *newbuf = g_byte_array_new();
+                        char *reqline = g_strdup_printf("%s %s HTTP/1.1\r\n",
+                                                        method, path);
+                        g_byte_array_append(newbuf, (const uint8_t *)reqline,
+                                            (guint)strlen(reqline));
+                        g_free(reqline);
+                        if (hdr_off > after_first)
+                            g_byte_array_append(newbuf, buf + after_first,
+                                                (guint)(hdr_off - after_first));
+                        if (len > hdr_off)
+                            g_byte_array_append(newbuf, buf + hdr_off,
+                                                (guint)(len - hdr_off));
+                        g_byte_array_set_size(conn->inbuf, newbuf->len);
+                        memcpy(conn->inbuf->data, newbuf->data, newbuf->len);
+                        g_byte_array_free(newbuf, true);
+                        g_free(text);
+                    } else {
+                        gsize rest = len - (gsize)(hdr_end - text);
+                        if (rest > 0)
+                            memmove(buf, hdr_end, rest);
+                        g_byte_array_set_size(conn->inbuf, (guint)rest);
+                        g_free(text);
+                    }
+                    if (!ok) {
+                        conn->state = CONN_FAILED;
+                        conn_http_reply(conn, false);
+                        return true;
+                    }
+                    conn_start_connect(conn);
+                    return true;
+                }
+                g_free(text);
+            }
+            if (len > PROXYDUMP_MAX_HEADER)
+                return false;
+            return true;
+        }
+        return false; /* neither SOCKS5 nor HTTP */
+    }
+
+    /* SOCKS5 request state (greeting already consumed). */
+    if (len < 4)
+        return true;
+    if (buf[0] != 5)
+        return false;
+    if (buf[1] != 1) {
+        /* Only CONNECT is supported; BIND/UDP ASSOCIATE are not:
+         * relaying them would need a second capture path. */
+        conn->state = CONN_FAILED;
+        conn_socks_reply(conn, 7);
+        return true;
+    }
+    uint8_t atyp = buf[3];
+    gsize need;
+    char host[256];
+    uint16_t port;
+
+    switch (atyp) {
+    case 1: /* IPv4 */
+        need = 10;
+        if (len < need)
+            return true;
+        g_snprintf(host, sizeof(host), "%u.%u.%u.%u",
+                   buf[4], buf[5], buf[6], buf[7]);
+        port = (uint16_t)((buf[8] << 8) | buf[9]);
+        break;
+    case 3: /* domain name */
+        if (len < 5)
+            return true;
+        need = 5 + buf[4] + 2;
+        if (len < need)
+            return true;
+        if (buf[4] == 0) /* a length byte always fits in host[] */
+            return false;
+        memcpy(host, buf + 5, buf[4]);
+        host[buf[4]] = '\0';
+        port = (uint16_t)((buf[5 + buf[4]] << 8) | buf[6 + buf[4]]);
+        break;
+    case 4: /* IPv6 */
+        need = 22;
+        if (len < need)
+            return true;
+        if (inet_ntop(AF_INET6, buf + 4, host, sizeof(host)) == NULL)
+            return false;
+        port = (uint16_t)((buf[20] << 8) | buf[21]);
+        break;
+    default:
+        conn->state = CONN_FAILED;
+        conn_socks_reply(conn, 8);
+        return true;
+    }
+    if (port == 0) {
+        conn->state = CONN_FAILED;
+        conn_socks_reply(conn, 8);
+        return true;
+    }
+
+    /* Keep any pipelined payload after the request. */
+    gsize rest = len - need;
+    if (rest > 0)
+        memmove(buf, buf + need, rest);
+    g_byte_array_set_size(conn->inbuf, (guint)rest);
+
+    if (!resolve_target(conn, host, port)) {
+        conn->state = CONN_FAILED;
+        conn_socks_reply(conn, 4);
+        return true;
+    }
+    conn_start_connect(conn);
+    return true;
+}
+
+/* Relay one recv() chunk from one side to the other. */
+static void
+conn_relay_chunk(conn_t *conn, bool from_client, const uint8_t *data, gsize len)
+{
+    emit_payload(conn, from_client, data, (uint32_t)len);
+    if (from_client)
+        queue_bytes(conn->to_upstream, &conn->to_upstream_off, data, len);
+    else
+        queue_bytes(conn->to_client, &conn->to_client_off, data, len);
+}
+
+/* The FIN teardown, emitted once a side reaches EOF. */
+static void
+conn_emit_fin(conn_t *conn, bool from_client)
+{
+    if (from_client) {
+        emit_client_data(conn, TCP_FIN | TCP_ACK, NULL, 0);
+        conn->client_seq += 1;
+        emit_server_data(conn, TCP_ACK, NULL, 0);
+    } else {
+        emit_server_data(conn, TCP_FIN | TCP_ACK, NULL, 0);
+        conn->server_seq += 1;
+        emit_client_data(conn, TCP_ACK, NULL, 0);
+    }
+}
+
+static void
+conn_maybe_finish(conn_t *conn)
+{
+    if (conn->dead)
+        return;
+    if (conn->state == CONN_FAILED &&
+        queue_pending(conn->to_client, conn->to_client_off) == 0) {
+        conn->dead = true;
+        return;
+    }
+    if (conn->state != CONN_RELAY)
+        return;
+
+    /* Half-close propagation: once a direction hits EOF and its
+     * queue has drained, shut down the peer's write side. */
+    if (conn->client_eof && !conn->upstream_shutdown &&
+        queue_pending(conn->to_upstream, conn->to_upstream_off) == 0 &&
+        conn->upstream_sock != INVALID_SOCKET) {
+        shutdown(conn->upstream_sock, SHUT_WR);
+        conn->upstream_shutdown = true;
+    }
+    if (conn->upstream_eof && !conn->client_shutdown &&
+        queue_pending(conn->to_client, conn->to_client_off) == 0 &&
+        conn->client_sock != INVALID_SOCKET) {
+        shutdown(conn->client_sock, SHUT_WR);
+        conn->client_shutdown = true;
+    }
+    if (conn->client_eof && conn->upstream_eof &&
+        queue_pending(conn->to_client, conn->to_client_off) == 0 &&
+        queue_pending(conn->to_upstream, conn->to_upstream_off) == 0) {
+        conn->dead = true;
+    }
+}
+
+/* ---------------------------------------------------------------- */
+/* Listener and main loop                                            */
+/* ---------------------------------------------------------------- */
+
+static bool
+setup_listener(const char *bind_addr, uint16_t port, socket_handle_t *out)
+{
+    struct sockaddr_storage addr;
+    int family;
+    socklen_t addrlen;
+    int one = 1;
+
+    memset(&addr, 0, sizeof(addr));
+    if (inet_pton(AF_INET, bind_addr, &((struct sockaddr_in *)&addr)->sin_addr) == 1) {
+        family = AF_INET;
+        addr.ss_family = AF_INET;
+        ((struct sockaddr_in *)&addr)->sin_port = htons(port);
+        addrlen = sizeof(struct sockaddr_in);
+    } else if (inet_pton(AF_INET6, bind_addr,
+                         &((struct sockaddr_in6 *)&addr)->sin6_addr) == 1) {
+        family = AF_INET6;
+        addr.ss_family = AF_INET6;
+        ((struct sockaddr_in6 *)&addr)->sin6_port = htons(port);
+        addrlen = sizeof(struct sockaddr_in6);
+    } else {
+        ws_warning("Invalid listen address '%s' (expected an IPv4 or IPv6 literal).",
+                   bind_addr);
+        return false;
+    }
+
+    *out = socket(family, SOCK_STREAM, IPPROTO_TCP);
+    if (*out == INVALID_SOCKET) {
+        ws_warning("Can't create socket: %s", g_strerror(errno));
+        return false;
+    }
+    if (setsockopt(*out, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
+                   sizeof(one)) != 0)
+        ws_warning("SO_REUSEADDR failed: %s", g_strerror(errno));
+    if (bind(*out, (struct sockaddr *)&addr, addrlen) != 0) {
+        ws_warning("Can't bind %s:%u: %s", bind_addr, port, g_strerror(errno));
+        closesocket(*out);
+        *out = INVALID_SOCKET;
+        return false;
+    }
+    if (listen(*out, 16) != 0) {
+        ws_warning("listen() failed: %s", g_strerror(errno));
+        closesocket(*out);
+        *out = INVALID_SOCKET;
+        return false;
+    }
+    set_nonblocking(*out);
+    return true;
+}
+
+/* Data read from one side while RELAYing (or pipelined early data). */
+static void
+conn_on_readable(conn_t *conn, bool from_client)
+{
+    uint8_t buf[PROXYDUMP_IO_SIZE];
+    socket_handle_t sock = from_client ? conn->client_sock : conn->upstream_sock;
+    int received;
+
+    if (sock == INVALID_SOCKET)
+        return;
+    received = recv(sock, (char *)buf, sizeof(buf), 0);
+    if (received > 0) {
+        if (conn->state == CONN_RELAY) {
+            conn_relay_chunk(conn, from_client, buf, (gsize)received);
+        } else if (from_client) {
+            /* Handshake bytes, or early data while connecting. */
+            if (conn->inbuf->len + (guint)received > PROXYDUMP_MAX_HEADER * 16) {
+                conn->dead = true;
+                return;
+            }
+            g_byte_array_append(conn->inbuf, buf, (guint)received);
+            if (!conn_parse_handshake(conn))
+                conn->dead = true;
+        }
+        /* Data from the server before RELAY cannot happen. */
+        return;
+    }
+    if (received == 0) {
+        if (conn->state == CONN_RELAY) {
+            if (from_client && !conn->client_eof) {
+                conn->client_eof = true;
+                conn_emit_fin(conn, true);
+            } else if (!from_client && !conn->upstream_eof) {
+                conn->upstream_eof = true;
+                conn_emit_fin(conn, false);
+            }
+        } else if (from_client) {
+            conn->dead = true;
+        }
+        return;
+    }
+    if (!sock_would_block())
+        conn->dead = true;
+}
+
+static void
+run_proxy(const char *fifo, const char *bind_addr, uint16_t port)
+{
+    socket_handle_t listener = INVALID_SOCKET;
+    GList *conns = NULL;
+    uint64_t bytes_written = 0;
+    int err = 0;
+
+    if (g_strcmp0(fifo, "-") == 0) {
+        dump_fp = ws_cwstream_open_stdout(WS_FILE_UNCOMPRESSED, &err);
+    } else {
+        dump_fp = ws_cwstream_open(fifo, WS_FILE_UNCOMPRESSED, &err);
+    }
+    if (dump_fp == NULL) {
+        ws_warning("Can't open capture output: %s", g_strerror(errno));
+        return;
+    }
+    dump_bytes_written = 0;
+    dump_err = 0;
+
+    if (!pcapng_write_section_header_block(dump_fp, NULL, NULL, NULL,
+                                           "proxydump (SOCKS5/HTTP proxy capture, no driver)",
+                                           (uint64_t)-1, &bytes_written, &err) ||
+        !pcapng_write_interface_description_block(dump_fp, NULL,
+                                                  "SOCKS5 proxy (loopback)",
+                                                  "proxied TCP traffic, synthesised IP packets",
+                                                  NULL, NULL, NULL,
+                                                  PROXYDUMP_DLT, PROXYDUMP_SNAPLEN,
+                                                  &bytes_written, 0, 6, &err)) {
+        ws_warning("Can't write pcapng header: %s", g_strerror(err));
+        ws_cwstream_close(dump_fp, NULL);
+        return;
+    }
+    ws_cwstream_flush(dump_fp, &err);
+
+    if (!setup_listener(bind_addr, port, &listener)) {
+        ws_cwstream_close(dump_fp, NULL);
+        return;
+    }
+    ws_debug("Proxy listening on %s:%u", bind_addr, port);
+
+    while (!extcap_end_application) {
+        fd_set read_set, write_set;
+        struct timeval timeout;
+        GList *link;
+        int max_fd = 0;
+        int sel;
+#if defined(_WIN32)
+        (void)max_fd;
+#else
+        socket_handle_t highest = listener;
+#endif
+
+        FD_ZERO(&read_set);
+        FD_ZERO(&write_set);
+        FD_SET(listener, &read_set);
+        for (link = conns; link != NULL; link = link->next) {
+            conn_t *conn = link->data;
+
+            if (!conn->client_eof &&
+                queue_pending(conn->to_client, conn->to_client_off) < PROXYDUMP_MAX_QUEUE &&
+                !(conn->state == CONN_RELAY && conn->upstream_eof))
+                FD_SET(conn->client_sock, &read_set);
+            if (queue_pending(conn->to_client, conn->to_client_off) > 0)
+                FD_SET(conn->client_sock, &write_set);
+
+            if (conn->upstream_sock != INVALID_SOCKET) {
+                if (conn->state == CONN_CONNECTING) {
+                    FD_SET(conn->upstream_sock, &write_set);
+                    FD_SET(conn->upstream_sock, &read_set);
+                } else if (conn->state == CONN_RELAY) {
+                    if (!conn->upstream_eof &&
+                        queue_pending(conn->to_upstream, conn->to_upstream_off) < PROXYDUMP_MAX_QUEUE)
+                        FD_SET(conn->upstream_sock, &read_set);
+                    if (queue_pending(conn->to_upstream, conn->to_upstream_off) > 0)
+                        FD_SET(conn->upstream_sock, &write_set);
+                }
+            }
+#ifndef _WIN32
+            if (conn->client_sock > highest)
+                highest = conn->client_sock;
+            if (conn->upstream_sock > highest)
+                highest = conn->upstream_sock;
+#endif
+        }
+
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 200000;
+#ifdef _WIN32
+        sel = select(0, &read_set, &write_set, NULL, &timeout);
+#else
+        max_fd = (int)highest;
+        sel = select(max_fd + 1, &read_set, &write_set, NULL, &timeout);
+#endif
+        if (sel < 0) {
+            if (sock_would_block() || errno == EINTR)
+                continue;
+            ws_warning("select() failed");
+            break;
+        }
+        if (sel == 0)
+            continue;
+
+        /* Accept any pending clients. */
+        if (FD_ISSET(listener, &read_set)) {
+            for (;;) {
+                socket_handle_t client = accept(listener, NULL, NULL);
+                if (client == INVALID_SOCKET)
+                    break;
+#if defined(_WIN32)
+                if (g_list_length(conns) >= FD_SETSIZE - 4) {
+                    closesocket(client);
+                    continue;
+                }
+#endif
+                set_nonblocking(client);
+                conns = g_list_append(conns, conn_new(client));
+            }
+        }
+
+        /* Service each connection.  Iterate over a copy because
+         * dead connections are unlinked below. */
+        GList *snapshot = g_list_copy(conns);
+        for (link = snapshot; link != NULL; link = link->next) {
+            conn_t *conn = link->data;
+
+            if (conn->upstream_sock != INVALID_SOCKET &&
+                conn->state == CONN_CONNECTING &&
+                (FD_ISSET(conn->upstream_sock, &read_set) ||
+                 FD_ISSET(conn->upstream_sock, &write_set))) {
+                conn_finish_connect(conn);
+            }
+
+            if (!conn->dead && FD_ISSET(conn->client_sock, &read_set))
+                conn_on_readable(conn, true);
+            if (!conn->dead && conn->upstream_sock != INVALID_SOCKET &&
+                conn->state == CONN_RELAY &&
+                FD_ISSET(conn->upstream_sock, &read_set))
+                conn_on_readable(conn, false);
+
+            if (!conn->dead &&
+                queue_pending(conn->to_client, conn->to_client_off) > 0 &&
+                !flush_queue(conn->client_sock, conn->to_client,
+                             &conn->to_client_off))
+                conn->dead = true;
+            if (!conn->dead && conn->upstream_sock != INVALID_SOCKET &&
+                queue_pending(conn->to_upstream, conn->to_upstream_off) > 0 &&
+                !flush_queue(conn->upstream_sock, conn->to_upstream,
+                             &conn->to_upstream_off))
+                conn->dead = true;
+
+            if (!conn->dead)
+                conn_maybe_finish(conn);
+        }
+        g_list_free(snapshot);
+
+        /* Unlink and free dead connections. */
+        for (link = conns; link != NULL; ) {
+            conn_t *conn = link->data;
+            GList *next = link->next;
+            if (conn->dead) {
+                conns = g_list_delete_link(conns, link);
+                conn_free(conn);
+            }
+            link = next;
+        }
+    }
+
+    for (GList *link = conns; link != NULL; link = link->next)
+        conn_free(link->data);
+    g_list_free(conns);
+    closesocket(listener);
+    ws_cwstream_close(dump_fp, NULL);
+    dump_fp = NULL;
+}
+
+int main(int argc, char *argv[])
+{
+    int ret = EXIT_FAILURE;
+    int option_idx = 0;
+    int result;
+    char *err_msg = NULL;
+    uint16_t port = 0;
+    char *bind_addr = NULL;
+    extcap_parameters *extcap_conf = g_new0(extcap_parameters, 1);
+    char *help_header;
+
+    g_set_prgname(PROXYDUMP_EXTCAP_INTERFACE);
+    cmdarg_err_init(extcap_log_cmdarg_err, extcap_log_cmdarg_err);
+    extcap_log_init(extcap_conf);
+    init_process_policies();
+
+    err_msg = configuration_init(argv[0], "wireshark");
+    if (err_msg != NULL) {
+        ws_warning("Can't get pathname of directory containing the extcap program: %s.", err_msg);
+        g_free(err_msg);
+        err_msg = NULL;
+    }
+
+    extcap_base_set_util_info(extcap_conf, argv[0],
+                              PROXYDUMP_VERSION_MAJOR, PROXYDUMP_VERSION_MINOR,
+                              PROXYDUMP_VERSION_RELEASE, NULL);
+    extcap_base_register_interface(extcap_conf, PROXYDUMP_EXTCAP_INTERFACE,
+                                   "SOCKS5 proxy capture (no driver, no admin)",
+                                   PROXYDUMP_DLT, "Raw IP");
+
+    help_header = ws_strdup_printf(
+        " %s --extcap-interfaces\n"
+        " %s --extcap-interface=%s --extcap-dlts\n"
+        " %s --extcap-interface=%s --extcap-config\n"
+        " %s --extcap-interface=%s --port=%u --fifo=FILENAME --capture\n",
+        argv[0], argv[0], PROXYDUMP_EXTCAP_INTERFACE, argv[0],
+        PROXYDUMP_EXTCAP_INTERFACE, argv[0], PROXYDUMP_EXTCAP_INTERFACE,
+        PROXYDUMP_DEFAULT_PORT);
+    extcap_help_add_header(extcap_conf, help_header);
+    g_free(help_header);
+
+    extcap_help_add_option(extcap_conf, "--help", "print this help");
+    extcap_help_add_option(extcap_conf, "--version", "print the version");
+    extcap_help_add_option(extcap_conf, "--port <port>", "loopback proxy listen port");
+    extcap_help_add_option(extcap_conf, "--bind <address>", "address to listen on (default loopback)");
+
+    if (argc == 1) {
+        help(extcap_conf);
+        ret = EXIT_SUCCESS;
+        goto end;
+    }
+
+    while ((result = ws_getopt_long(argc, argv, ":", longopts, &option_idx)) != -1) {
+        switch (result) {
+        case OPT_VERSION:
+            extcap_version_print(extcap_conf);
+            ret = EXIT_SUCCESS;
+            goto end;
+        case OPT_HELP:
+            help(extcap_conf);
+            ret = EXIT_SUCCESS;
+            goto end;
+        case OPT_PORT:
+            if (!ws_strtou16(ws_optarg, NULL, &port)) {
+                ws_warning("Invalid port: %s", ws_optarg);
+                goto end;
+            }
+            break;
+        case OPT_BIND:
+            g_free(bind_addr);
+            bind_addr = g_strdup(ws_optarg);
+            break;
+        case ':':
+            ws_warning("Option '%s' requires an argument", argv[ws_optind - 1]);
+            break;
+        default:
+            if (!extcap_base_parse_options(extcap_conf,
+                    result - EXTCAP_OPT_LIST_INTERFACES, ws_optarg)) {
+                ws_warning("Invalid option: %s", argv[ws_optind - 1]);
+                goto end;
+            }
+            break;
+        }
+    }
+
+    extcap_cmdline_debug(argv, argc);
+
+    if (extcap_base_handle_interface(extcap_conf)) {
+        ret = EXIT_SUCCESS;
+        goto end;
+    }
+
+    if (extcap_conf->show_config) {
+        ret = list_config(extcap_conf->interface);
+        goto end;
+    }
+
+    if (extcap_conf->show_config_option) {
+        ret = EXIT_SUCCESS;
+        goto end;
+    }
+
+    if (extcap_conf->capture) {
+        if (g_strcmp0(extcap_conf->interface, PROXYDUMP_EXTCAP_INTERFACE)) {
+            ws_warning("ERROR: invalid interface");
+            goto end;
+        }
+        if (extcap_conf->fifo == NULL) {
+            ws_warning("ERROR: no output fifo was specified.");
+            goto end;
+        }
+        err_msg = ws_init_sockets();
+        if (err_msg != NULL) {
+            ws_warning("Error: %s", err_msg);
+            goto end;
+        }
+        if (!extcap_base_register_graceful_shutdown_cb(extcap_conf, NULL)) {
+            ws_warning("ERROR: can't register graceful shutdown callback.");
+            goto end;
+        }
+        run_proxy(extcap_conf->fifo,
+                  bind_addr != NULL ? bind_addr : PROXYDUMP_DEFAULT_BIND,
+                  port != 0 ? port : PROXYDUMP_DEFAULT_PORT);
+        ws_cleanup_sockets();
+        ret = EXIT_SUCCESS;
+    }
+
+end:
+    g_free(err_msg);
+    g_free(bind_addr);
+    extcap_base_cleanup(&extcap_conf);
+    return ret;
+}
+
+/*
+ * Editor modelines  -  https://www.wireshark.org/tools/modelines.html
+ *
+ * Local variables:
+ * c-basic-offset: 4
+ * tab-width: 8
+ * indent-tabs-mode: nil
+ * End:
+ *
+ * vi: set shiftwidth=4 tabstop=8 noexpandtab:
+ * :indentSize=4:tabSize=8:noTabs=false:
+ */

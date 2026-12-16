@@ -108,6 +108,8 @@ Note also that an interface might be hidden if it’s inaccessible to Wireshark 
 Direct live capture from a network interface on Windows requires a capture driver such as Npcap.
 If you cannot install one, for example because you do not have administrator rights, you can still analyse captures with tools built into Windows:
 
+* Select the *SOCKS5 proxy capture (no driver, no admin)* interface, then point an application at its loopback SOCKS5 proxy (default `127.0.0.1:1080`, e.g. `curl --socks5-hostname 127.0.0.1:1080 https://example.org/`).
+  The connections made through the proxy are captured live as synthesised IP/TCP packets; this needs neither a driver nor administrator rights, but only captures traffic routed through the proxy.
 * Select the *Windows pktmon ETL (no Npcap driver)* interface and point it at an ETL file recorded with `pktmon`.
   Wireshark converts the file to pcapng with the built-in `pktmon etl2pcap` command; the conversion needs neither a driver nor administrator rights.
 * Select the *Event Tracing for Windows (ETW) reader* interface to read an existing ETL file.

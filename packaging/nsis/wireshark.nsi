@@ -1188,6 +1188,14 @@ SectionEnd
 !insertmacro CheckExtrasFlag "wifidump"
 !endif
 
+!ifdef BUILD_proxydump
+Section /o "Proxydump" SecProxydump
+;-------------------------------------------
+  !insertmacro InstallExtcap "proxydump"
+SectionEnd
+!insertmacro CheckExtrasFlag "proxydump"
+!endif
+
 Section /o "UDPdump" SecUDPdump
 ;-------------------------------------------
   !insertmacro InstallExtcap "udpdump"
@@ -1214,6 +1222,9 @@ Section "-Write Registry Keys"
   ; Ciscodump and Wifidump are combined with sshdump
   !ifdef LIBSSH_FOUND
     !insertmacro ComponentInstalled "Extcaps\sshdump" ${SecSshdump}
+  !endif
+  !ifdef BUILD_proxydump
+    !insertmacro ComponentInstalled "Extcaps\proxydump" ${SecProxydump}
   !endif
   !insertmacro ComponentInstalled "Extcaps\udpdump" ${SecUdpdump}
 SectionEnd
@@ -1305,6 +1316,9 @@ Function .onInit
   !ifdef LIBSSH_FOUND
     ; Ciscodump and Wifidump are combined with sshdump
     !insertmacro ComponentPrevInstalled "Extcaps\sshdump" ${SecSshdump}
+  !endif
+  !ifdef BUILD_proxydump
+    !insertmacro ComponentPrevInstalled "Extcaps\proxydump" ${SecProxydump}
   !endif
   !insertmacro ComponentPrevInstalled "Extcaps\udpdump" ${SecUdpdump}
 
@@ -1548,6 +1562,7 @@ Delete "$INSTDIR\extcap\etwdump.*"
 Delete "$INSTDIR\extcap\pktmondump.*"
 Delete "$INSTDIR\extcap\randpktdump.*"
 Delete "$INSTDIR\extcap\sshdump.*"
+Delete "$INSTDIR\extcap\proxydump.*"
 Delete "$INSTDIR\extcap\udpdump.*"
 Delete "$INSTDIR\extcap\wifidump.*"
 Delete "$INSTDIR\gpl-2.0-standalone.html"
@@ -1735,6 +1750,9 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecRandpktdump} "Provide an interface to the random packet generator. (see also randpkt)"
   !ifdef LIBSSH_FOUND
   !insertmacro MUI_DESCRIPTION_TEXT ${SecSshdump} "Provide remote capture through SSH. (tcpdump, Cisco EPC, wifi)"
+  !endif
+  !ifdef BUILD_proxydump
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecProxydump} "Capture TCP traffic through a loopback SOCKS5/HTTP proxy. No capture driver and no administrator rights required."
   !endif
   !insertmacro MUI_DESCRIPTION_TEXT ${SecUDPdump} "Provide capture interface to receive UDP packets streamed from network devices."
 

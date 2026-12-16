@@ -178,18 +178,19 @@ convert_etl_to_pcapng(const char *etlfile, const char *outfile,
 static bool
 copy_pcapng_to_fifo(const char *infile, const char *fifo, char **err_msg)
 {
-    char *contents = NULL;
-    gsize length = 0;
-    GError *error = NULL;
+    FILE *in = NULL;
     FILE *fp = NULL;
     bool ok = false;
+    /* Heap buffer: 64 KiB on the stack would exceed -Wstack-usage. */
+    uint8_t *buf = g_new(uint8_t, 65536);
+    size_t nread;
 
-    if (!g_file_get_contents(infile, &contents, &length, &error)) {
+    in = ws_fopen(infile, "rb");
+    if (in == NULL) {
         if (err_msg != NULL)
             *err_msg = g_strdup_printf("Can't read converted capture: %s",
-                error ? error->message : "unknown error");
-        if (error)
-            g_error_free(error);
+                g_strerror(errno));
+        g_free(buf);
         return false;
     }
 
@@ -205,9 +206,19 @@ copy_pcapng_to_fifo(const char *infile, const char *fifo, char **err_msg)
         goto done;
     }
 
-    if (length > 0 && fwrite(contents, 1, length, fp) != length) {
+    /* Stream the copy in chunks: a pktmon trace converted to
+     * pcapng can be far larger than available memory. */
+    while ((nread = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, nread, fp) != nread) {
+            if (err_msg != NULL)
+                *err_msg = g_strdup_printf("Can't write to output fifo: %s",
+                    g_strerror(errno));
+            goto done;
+        }
+    }
+    if (ferror(in)) {
         if (err_msg != NULL)
-            *err_msg = g_strdup_printf("Can't write to output fifo: %s",
+            *err_msg = g_strdup_printf("Can't read converted capture: %s",
                 g_strerror(errno));
         goto done;
     }
@@ -218,7 +229,8 @@ copy_pcapng_to_fifo(const char *infile, const char *fifo, char **err_msg)
 done:
     if (fp != NULL && fp != stdout)
         fclose(fp);
-    g_free(contents);
+    fclose(in);
+    g_free(buf);
     return ok;
 }
 
