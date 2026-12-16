@@ -116,8 +116,12 @@ find_pktmon(void)
 static char *
 make_temp_pcapng_path(void)
 {
-    return g_strdup_printf("%s%cwireshark-pktmondump-%u-%u.pcapng",
-        g_get_tmp_dir(), G_DIR_SEPARATOR, (unsigned)g_getpid(), g_random_int());
+    char *name = g_strdup_printf("wireshark-pktmondump-%08x%08x.pcapng",
+        (unsigned)g_random_int(), (unsigned)g_random_int());
+    char *path = g_build_filename(g_get_tmp_dir(), name, NULL);
+
+    g_free(name);
+    return path;
 }
 
 /*
