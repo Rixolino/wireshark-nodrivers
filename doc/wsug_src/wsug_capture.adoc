@@ -101,6 +101,21 @@ Hovering over an interface will show any associated IPv4 and IPv6 addresses and 
 Wireshark isn't limited to just network interfaces -- on most systems you can also capture USB, Bluetooth, and other types of packets.
 Note also that an interface might be hidden if it’s inaccessible to Wireshark or if it has been hidden as described in <<ChCapManageInterfacesSection>>.
 
+[#ChCapNoDriverWindows]
+
+==== Capturing without a driver on Microsoft Windows
+
+Direct live capture from a network interface on Windows requires a capture driver such as Npcap.
+If you cannot install one, for example because you do not have administrator rights, you can still analyse captures with tools built into Windows:
+
+* Select the *Windows pktmon ETL (no Npcap driver)* interface and point it at an ETL file recorded with `pktmon`.
+  Wireshark converts the file to pcapng with the built-in `pktmon etl2pcap` command; the conversion needs neither a driver nor administrator rights.
+* Select the *Event Tracing for Windows (ETW) reader* interface to read an existing ETL file.
+  Starting a new live ETW session normally needs an elevated token.
+* Open an existing pcap or pcapng file with menu:File[Open].
+
+See `doc/README.windows-no-driver` for the exact commands and limitations.
+
 [#ChCapCaptureOptions]
 
 === The “Capture Options” Dialog Box

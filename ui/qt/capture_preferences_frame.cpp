@@ -62,7 +62,10 @@ CapturePreferencesFrame::CapturePreferencesFrame(QWidget *parent) :
             "<p>"
             "Local interfaces are unavailable because no packet capture driver is installed."
             "</p><p>"
-            "You can fix this by installing <a href=\"https://npcap.com/\">Npcap</a>."
+            "You can still read captures without a driver with the Windows pktmon ETL "
+            "and ETW extcap interfaces, or by opening a pcap/pcapng file."
+            "</p><p>"
+            "For direct live capture install <a href=\"https://npcap.com/\">Npcap</a>."
             "</p>"));
     }
     ui->warningLabel->setVisible(!has_npcap);

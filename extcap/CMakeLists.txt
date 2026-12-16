@@ -308,6 +308,26 @@ if(BUILD_etwdump AND WIN32)
 	add_dependencies(extcaps etwdump)
 endif()
 
+if(BUILD_pktmondump AND WIN32)
+	set(pktmondump_LIBS
+		extcap-base
+		wsutil
+		wireshark_flavor-obj
+		${CMAKE_DL_LIBS}
+		${SOCKET_LIBRARY}
+	)
+	set(pktmondump_FILES
+		pktmondump.c
+	)
+
+	set_executable_resources(pktmondump "pktmondump")
+	add_executable(pktmondump ${pktmondump_FILES})
+	set_extcap_executable_properties(pktmondump)
+	target_link_libraries(pktmondump ${pktmondump_LIBS})
+	install(TARGETS pktmondump RUNTIME DESTINATION ${EXTCAP_INSTALL_LIBDIR})
+	add_dependencies(extcaps pktmondump)
+endif()
+
 if(BUILD_sdjournal AND SYSTEMD_FOUND)
 	set(sdjournal_LIBS
 		extcap-base

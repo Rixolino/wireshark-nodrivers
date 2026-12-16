@@ -23,6 +23,7 @@
 
 #cmakedefine MMDBRESOLVE_EXE @MMDBRESOLVE_EXE@
 #cmakedefine BUILD_etwdump
+#cmakedefine BUILD_pktmondump
 #cmakedefine SPANDSP_FOUND
 #cmakedefine BCG729_FOUND
 #cmakedefine SBC_FOUND

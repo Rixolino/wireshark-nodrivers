@@ -377,7 +377,13 @@ void InterfaceFrame::resetInterfaceTreeDisplay()
                 "<p>"
                 "Local interfaces are unavailable because no packet capture driver is installed."
                 "</p><p>"
-                "You can fix this by installing <a href=\"https://npcap.com/\">Npcap</a>."
+                "You can still capture without a driver by selecting the "
+                "<em>Windows pktmon ETL (no Npcap driver)</em> or "
+                "<em>Event Tracing for Windows (ETW) reader</em> interface below, "
+                "or by opening an existing pcap/pcapng file."
+                "</p><p>"
+                "For direct live capture install "
+                "<a href=\"https://npcap.com/\">Npcap</a>."
                 "</p>"));
         } else if (!npf_sys_is_running()) {
             ui->warningLabel->setText(tr(

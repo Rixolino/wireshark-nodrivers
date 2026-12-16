@@ -512,7 +512,18 @@ wtap_open_return_val etw_dump(const char* etl_filename, const char* pcapng_filen
                 &super_trace_properties.prop);
             if (*err != ERROR_SUCCESS)
             {
-                *err_info = ws_strdup_printf("StartTrace failed: %s", win32strerror(*err));
+                if (*err == ERROR_ACCESS_DENIED || *err == ERROR_PRIVILEGE_NOT_HELD) {
+                    /* No driver is involved here, but starting a system-wide
+                     * real-time ETW session does need an elevated token. */
+                    *err_info = ws_strdup_printf("StartTrace failed: %s\n"
+                        "Starting a live ETW session requires administrator rights. "
+                        "If you cannot run as Administrator, set the ETL file option "
+                        "to read a trace that was recorded beforehand instead.",
+                        win32strerror(*err));
+                }
+                else {
+                    *err_info = ws_strdup_printf("StartTrace failed: %s", win32strerror(*err));
+                }
                 returnVal = WTAP_OPEN_ERROR;
                 break;
             }

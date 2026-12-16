@@ -2279,12 +2279,15 @@ get_pcap_failure_secondary_error_message(cap_device_open_status open_status,
      */
     if (!has_npcap) {
         return
-            "In order to capture packets, Npcap must be installed. See\n"
+            "Live capture from a network interface requires Npcap. See\n"
             "\n"
             "        https://npcap.com/\n"
             "\n"
-            "for a downloadable version of Npcap and for instructions on how to\n"
-            "install it.";
+            "for a downloadable version and installation instructions.\n"
+            "\n"
+            "Without installing a driver you can still open pcap/pcapng files\n"
+            "or use the \"Windows pktmon ETL (no Npcap driver)\" and ETW\n"
+            "interfaces to read captures made with built-in Windows tools.";
     }
 #endif
 

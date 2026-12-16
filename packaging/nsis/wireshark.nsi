@@ -1162,6 +1162,14 @@ SectionEnd
 !insertmacro CheckExtrasFlag "etwdump"
 !endif
 
+!ifdef BUILD_pktmondump
+Section "Pktmondump" SecPktmondump
+;-------------------------------------------
+  !insertmacro InstallExtcap "pktmondump"
+SectionEnd
+!insertmacro CheckExtrasFlag "pktmondump"
+!endif
+
 Section /o "Randpktdump" SecRandpktdump
 ;-------------------------------------------
   !insertmacro InstallExtcap "randpktdump"
@@ -1198,6 +1206,9 @@ Section "-Write Registry Keys"
   !insertmacro ComponentInstalled "Extcaps\androiddump" ${SecAndroiddump}
   !ifdef BUILD_etwdump
     !insertmacro ComponentInstalled "Extcaps\etwdump" ${SecEtwdump}
+  !endif
+  !ifdef BUILD_pktmondump
+    !insertmacro ComponentInstalled "Extcaps\pktmondump" ${SecPktmondump}
   !endif
   !insertmacro ComponentInstalled "Extcaps\randpktdump" ${SecRandpktdump}
   ; Ciscodump and Wifidump are combined with sshdump
@@ -1286,6 +1297,9 @@ Function .onInit
   !insertmacro ComponentPrevInstalled "Extcaps\androiddump" ${SecAndroiddump}
   !ifdef BUILD_etwdump
     !insertmacro ComponentPrevInstalled "Extcaps\etwdump" ${SecEtwdump}
+  !endif
+  !ifdef BUILD_pktmondump
+    !insertmacro ComponentPrevInstalled "Extcaps\pktmondump" ${SecPktmondump}
   !endif
   !insertmacro ComponentPrevInstalled "Extcaps\randpktdump" ${SecRandpktdump}
   !ifdef LIBSSH_FOUND
@@ -1531,6 +1545,7 @@ Delete "$INSTDIR\diameter\*.*"
 Delete "$INSTDIR\extcap\androiddump.*"
 Delete "$INSTDIR\extcap\ciscodump.*"
 Delete "$INSTDIR\extcap\etwdump.*"
+Delete "$INSTDIR\extcap\pktmondump.*"
 Delete "$INSTDIR\extcap\randpktdump.*"
 Delete "$INSTDIR\extcap\sshdump.*"
 Delete "$INSTDIR\extcap\udpdump.*"
@@ -1713,6 +1728,9 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecAndroiddump} "Provide capture interfaces from Android devices."
   !ifdef BUILD_etwdump
   !insertmacro MUI_DESCRIPTION_TEXT ${SecEtwdump} "Provide an interface to read Event Tracing for Windows (ETW) event trace (ETL)."
+  !endif
+  !ifdef BUILD_pktmondump
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecPktmondump} "Read Windows pktmon ETL captures without installing Npcap or running as Administrator."
   !endif
   !insertmacro MUI_DESCRIPTION_TEXT ${SecRandpktdump} "Provide an interface to the random packet generator. (see also randpkt)"
   !ifdef LIBSSH_FOUND

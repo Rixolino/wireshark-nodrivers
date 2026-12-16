@@ -1,0 +1,93 @@
+Capturing and reading packets on Windows without installing a driver
+===================================================================
+
+Wireshark's traditional local capture path uses Npcap (wpcap.dll plus the
+npf.sys driver).  Installing that driver requires administrator rights and
+is not always possible.  Windows 10 and later include their own packet
+monitor, "pktmon", and Event Tracing for Windows (ETW).  Both can produce
+capture files that Wireshark can read without any third-party driver and,
+for the file-based steps described below, without administrator rights.
+
+This document describes the driver-free paths.  It does not claim that a
+full, promiscuous, live capture of every frame on an interface is possible
+without a kernel component: Windows does not provide that to ordinary user
+processes.  If you need that, Npcap remains the supported solution.
+
+
+1. Using the "pktmondump" extcap (no driver, no administrator rights)
+---------------------------------------------------------------------
+
+pktmondump is an extcap interface shipped with Wireshark for Windows.  It
+converts an ETL log previously recorded by Windows pktmon into pcapng and
+streams it into Wireshark.  The conversion itself only reads a file, so it
+works for any user.
+
+Recording the ETL file (one-time, needs administrator rights):
+
+    pktmon start --capture --pkt-size 0 -f C:\Temp\trace.etl
+    ... reproduce the traffic ...
+    pktmon stop
+
+If you cannot record it yourself, ask an administrator to provide an ETL
+file, or use a capture file someone else recorded.
+
+Reading it in Wireshark:
+
+  * Capture > Interfaces (or the "Capture" card on the welcome page).
+  * Select "Windows pktmon ETL (no Npcap driver)".
+  * Set the "ETL file (pktmon capture)" option to the .etl file.
+  * Start the capture.  The packets appear as an ordinary Ethernet capture.
+
+The extcap also accepts --drop-only and --component-id if you want only
+dropped packets or a particular pktmon component.
+
+You can perform the same conversion outside Wireshark and simply open the
+result, which is useful if you only need to inspect the file later:
+
+    pktmon etl2pcap C:\Temp\trace.etl --out C:\Temp\trace.pcapng
+
+Then use File > Open in Wireshark on trace.pcapng.  Neither etl2pcap nor
+opening the pcapng file needs administrator rights or a capture driver.
+
+
+2. Using the "etwdump" extcap (ETW)
+-----------------------------------
+
+The etwdump extcap also ships with Wireshark on Windows.  It reads an ETL
+file produced with ETW providers (for example Microsoft-Windows-NDIS-
+PacketCapture, WinINet, WebIO or SMBClient) and writes pcapng.
+
+  * Capture > Interfaces > "Event Tracing for Windows (ETW) reader".
+  * Set "ETL file (source)" to an existing .etl file, or select providers
+    in the "Providers" table for a live ETW session.
+
+Reading an ETL file needs no driver and no administrator rights.  Starting
+a *live* ETW session calls StartTrace()/EnableTraceEx2() and normally does
+require an elevated token; if you are not an administrator, use an ETL
+file that was recorded beforehand.
+
+
+3. Opening an existing capture file
+-----------------------------------
+
+Wireshark can always read pcap and pcapng files without any capture
+driver.  Use File > Open, or start Wireshark with the file name:
+
+    wireshark C:\Temp\trace.pcapng
+
+This is the simplest driver-free option when a capture file already exists.
+
+
+Build notes
+-----------
+
+BUILD_pktmondump and BUILD_etwdump default to ON on Windows.  pktmondump
+requires pktmon.exe, which is part of Windows 10 version 1809 and later.
+The extcap executables are installed in the "extcap" subdirectory next to
+Wireshark and are discovered automatically; no registry entry or service
+installation is needed.
+
+Unlike ENABLE_PCAP=OFF (which removes dumpcap and therefore the whole
+capture pipeline), keeping the normal build makes these extcaps usable
+from the Wireshark capture UI even when Npcap is not installed: dumpcap
+starts without wpcap.dll and extcap interfaces are still enumerated.

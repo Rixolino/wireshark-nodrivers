@@ -344,14 +344,21 @@ cant_load_npcap_err(const char *app_name)
 
 	g_string_printf(err,
 "Unable to load Npcap (wpcap.dll); %s will not be able to\n"
-"capture packets.\n"
+"capture packets from local network interfaces.\n"
 "\n"
-"In order to capture packets Npcap must be installed. See\n"
+"If you cannot install a capture driver (for example because you are\n"
+"not an administrator), you can still analyse captures without one:\n"
+"\n"
+"  - select the \"Windows pktmon ETL (no Npcap driver)\" or the\n"
+"    \"Event Tracing for Windows (ETW) reader\" interface and open a\n"
+"    capture recorded with the Windows pktmon or ETW tools;\n"
+"  - open an existing pcap or pcapng file with File > Open.\n"
+"\n"
+"For direct, live capture from a network interface, install Npcap from\n"
 "\n"
 "        https://npcap.com/\n"
 "\n"
-"for a downloadable version of Npcap and for instructions on how to\n"
-"install it.",
+"and follow the installation instructions there.",
 	app_name);
 
 	if (caplibs_have_winpcap()) {
