@@ -29,8 +29,17 @@ from all three).
 
   * Capture > Interfaces > "SOCKS5 proxy capture (no driver, no admin)".
   * Note the listen port (default 1080).
-  * Point an application at the proxy, e.g. a browser's SOCKS5 proxy
-    setting "127.0.0.1 / 1080", or:  curl --socks5-hostname 127.0.0.1:1080 https://example.org/
+  * On Windows, starting the capture automatically points the per-user
+    system proxy (HKCU Internet Settings; no administrator rights) at
+    proxydump, so Chrome/Edge and other WinINET applications route
+    through it with no manual configuration.  The previous settings
+    are restored when the capture stops.  Check "Don't change
+    Windows proxy settings" in the interface options to opt out.
+    (Firefox ignores the system proxy by default: set its SOCKS5
+    proxy to 127.0.0.1 / 1080 manually.)
+  * Or point an application at the proxy explicitly, e.g. a browser's
+    SOCKS5 proxy setting "127.0.0.1 / 1080", or:
+    curl --socks5-hostname 127.0.0.1:1080 https://example.org/
   * Every connection through the proxy appears in Wireshark as
     synthesised IP/TCP packets (LINKTYPE_RAW): SYN/SYN-ACK/ACK, data
     segments with correct sequence numbers and checksums, FIN teardown.

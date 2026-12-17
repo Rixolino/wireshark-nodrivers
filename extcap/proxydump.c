@@ -12,6 +12,15 @@
  * SOCKS5 proxy of 127.0.0.1:<port>, or curl --socks5-hostname), so it
  * is not a promiscuous capture of other hosts' traffic.
  *
+ * On Windows, unless --no-system-proxy is given, starting a capture
+ * also points the per-user system proxy (HKCU Internet Settings,
+ * no administrator rights needed) at this proxy, so browsers using
+ * the system proxy (Chrome/Edge) route through it without any manual
+ * configuration. The previous proxy values are saved under a
+ * "Proxydump" subkey and restored when the capture stops (also via
+ * the extcap postkill cleanup, because Wireshark terminates the
+ * capture process on Windows).
+ *
  * For every proxied connection proxydump synthesises the IP/TCP
  * packets (SYN/SYN-ACK/ACK handshake, data segments with correct
  * sequence numbers and checksums, FIN teardown) and writes them as
@@ -31,6 +40,9 @@
 #ifdef interface
 #undef interface
 #endif
+#ifdef _WIN32
+#include <wininet.h>
+#endif
 
 #include <extcap/extcap-base.h>
 
@@ -47,6 +59,7 @@
 
 #include <glib.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef SHUT_WR
@@ -90,7 +103,8 @@ enum {
     OPT_HELP,
     OPT_VERSION,
     OPT_PORT,
-    OPT_BIND
+    OPT_BIND,
+    OPT_NO_SYSTEM_PROXY
 };
 
 static const struct ws_option longopts[] = {
@@ -99,6 +113,7 @@ static const struct ws_option longopts[] = {
     { "version", ws_no_argument,       NULL, OPT_VERSION },
     { "port",    ws_required_argument, NULL, OPT_PORT },
     { "bind",    ws_required_argument, NULL, OPT_BIND },
+    { "no-system-proxy", ws_no_argument, NULL, OPT_NO_SYSTEM_PROXY },
     { 0, 0, 0, 0 }
 };
 
@@ -174,6 +189,11 @@ list_config(const char *interface)
         "{type=string}{default=%s}"
         "{tooltip=Address to listen on. Loopback only is recommended}"
         "{group=Capture}\n", inc++, PROXYDUMP_DEFAULT_BIND);
+    printf("arg {number=%u}{call=--no-system-proxy}"
+        "{display=Don't change Windows proxy settings}"
+        "{type=boolflag}{default=false}"
+        "{tooltip=By default, while capturing, the per-user Windows proxy is pointed at this proxy (no administrator rights needed) and restored afterwards. Check to leave the system settings untouched}"
+        "{group=Capture}\n", inc++);
 
     extcap_config_debug(&inc);
     return EXIT_SUCCESS;
@@ -1072,6 +1092,294 @@ setup_listener(const char *bind_addr, uint16_t port, socket_handle_t *out)
     return true;
 }
 
+/* ---------------------------------------------------------------- */
+/* Per-user Windows system proxy management (Windows only)         */
+/* ---------------------------------------------------------------- */
+
+/*
+ * While capturing, point the per-user system proxy (HKCU Internet
+ * Settings) at this proxy so applications using the system proxy
+ * (Chrome/Edge and other WinINET clients) route their traffic
+ * through proxydump without manual configuration.  The previous
+ * values are kept, with a reference count, in a "Proxydump" subkey
+ * of Internet Settings, so they can be restored by a later process:
+ * Wireshark terminates the capture process when the user stops the
+ * capture, and then re-invokes this extcap with
+ * --extcap-cleanup-postkill.  Everything is per-user: no
+ * administrator rights are required.
+ */
+static void system_proxy_release(void);
+static void system_proxy_cleanup_postkill(void);
+
+#ifdef _WIN32
+
+#define PROXY_SETTINGS_PATH L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+#define PROXY_STATE_PATH    L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Proxydump"
+
+static bool proxy_counted_here;   /* this process incremented the state refcount */
+static bool proxy_released_here;  /* this process already released it */
+
+typedef struct {
+    bool    enable_exists;
+    DWORD   enable;
+    bool    server_exists;
+    wchar_t server[512];
+    bool    override_exists;
+    wchar_t override[1024];
+} proxy_saved_t;
+
+static bool
+proxy_read_dword(HKEY key, const wchar_t *name, DWORD *out)
+{
+    DWORD type = 0;
+    DWORD size = sizeof(*out);
+
+    *out = 0;
+    if (RegQueryValueExW(key, name, NULL, &type, (LPBYTE)out, &size) != ERROR_SUCCESS)
+        return false;
+    return type == REG_DWORD && size == sizeof(*out);
+}
+
+static bool
+proxy_read_string(HKEY key, const wchar_t *name, wchar_t *buf, DWORD buf_chars)
+{
+    DWORD type = 0;
+    DWORD size = buf_chars * (DWORD)sizeof(wchar_t);
+
+    buf[0] = L'\0';
+    if (RegQueryValueExW(key, name, NULL, &type, (LPBYTE)buf, &size) != ERROR_SUCCESS)
+        return false;
+    return type == REG_SZ && size >= sizeof(wchar_t);
+}
+
+static bool
+proxy_write_dword(HKEY key, const wchar_t *name, DWORD value)
+{
+    return RegSetValueExW(key, name, 0, REG_DWORD, (const BYTE *)&value,
+                          sizeof(value)) == ERROR_SUCCESS;
+}
+
+static bool
+proxy_write_string(HKEY key, const wchar_t *name, const wchar_t *value)
+{
+    return RegSetValueExW(key, name, 0, REG_SZ, (const BYTE *)value,
+                          (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+static void
+proxy_notify_changed(void)
+{
+    InternetSetOptionW(NULL, INTERNET_OPTION_SETTINGS_CHANGED, NULL, 0);
+    InternetSetOptionW(NULL, INTERNET_OPTION_REFRESH, NULL, 0);
+}
+
+static void
+proxy_load_saved(HKEY state_key, proxy_saved_t *saved)
+{
+    DWORD flag = 0;
+
+    memset(saved, 0, sizeof(*saved));
+    saved->enable_exists = proxy_read_dword(state_key, L"SavedProxyEnableExists", &flag) && flag != 0;
+    if (saved->enable_exists)
+        proxy_read_dword(state_key, L"SavedProxyEnable", &saved->enable);
+    saved->server_exists = proxy_read_dword(state_key, L"SavedProxyServerExists", &flag) && flag != 0;
+    if (saved->server_exists)
+        proxy_read_string(state_key, L"SavedProxyServer", saved->server,
+                          G_N_ELEMENTS(saved->server));
+    saved->override_exists = proxy_read_dword(state_key, L"SavedProxyOverrideExists", &flag) && flag != 0;
+    if (saved->override_exists)
+        proxy_read_string(state_key, L"SavedProxyOverride", saved->override,
+                          G_N_ELEMENTS(saved->override));
+}
+
+static void
+proxy_save_saved(HKEY state_key, const proxy_saved_t *saved)
+{
+    proxy_write_dword(state_key, L"SavedProxyEnableExists", saved->enable_exists ? 1 : 0);
+    if (saved->enable_exists)
+        proxy_write_dword(state_key, L"SavedProxyEnable", saved->enable);
+    proxy_write_dword(state_key, L"SavedProxyServerExists", saved->server_exists ? 1 : 0);
+    if (saved->server_exists)
+        proxy_write_string(state_key, L"SavedProxyServer", saved->server);
+    proxy_write_dword(state_key, L"SavedProxyOverrideExists", saved->override_exists ? 1 : 0);
+    if (saved->override_exists)
+        proxy_write_string(state_key, L"SavedProxyOverride", saved->override);
+}
+
+static void
+system_proxy_do_restore(void)
+{
+    static const wchar_t *state_values[] = {
+        L"RefCount",
+        L"SavedProxyEnableExists", L"SavedProxyEnable",
+        L"SavedProxyServerExists", L"SavedProxyServer",
+        L"SavedProxyOverrideExists", L"SavedProxyOverride",
+    };
+    HKEY state_key = NULL, settings_key = NULL;
+    DWORD refcount = 0;
+    proxy_saved_t saved;
+    unsigned i;
+
+    if (proxy_released_here)
+        return;
+    proxy_released_here = true;
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, PROXY_STATE_PATH, 0,
+                      KEY_QUERY_VALUE | KEY_SET_VALUE,
+                      &state_key) != ERROR_SUCCESS)
+        return;
+    if (!proxy_read_dword(state_key, L"RefCount", &refcount) || refcount == 0) {
+        RegCloseKey(state_key);
+        return;
+    }
+    if (refcount > 1) {
+        proxy_write_dword(state_key, L"RefCount", refcount - 1);
+        RegCloseKey(state_key);
+        return;
+    }
+
+    /* Last reference: put the saved settings back. */
+    proxy_load_saved(state_key, &saved);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, PROXY_SETTINGS_PATH, 0,
+                      KEY_SET_VALUE, &settings_key) == ERROR_SUCCESS) {
+        if (saved.enable_exists)
+            proxy_write_dword(settings_key, L"ProxyEnable", saved.enable);
+        else
+            RegDeleteValueW(settings_key, L"ProxyEnable");
+        if (saved.server_exists)
+            proxy_write_string(settings_key, L"ProxyServer", saved.server);
+        else
+            RegDeleteValueW(settings_key, L"ProxyServer");
+        if (saved.override_exists)
+            proxy_write_string(settings_key, L"ProxyOverride", saved.override);
+        else
+            RegDeleteValueW(settings_key, L"ProxyOverride");
+        RegCloseKey(settings_key);
+        proxy_notify_changed();
+    }
+    for (i = 0; i < G_N_ELEMENTS(state_values); i++)
+        RegDeleteValueW(state_key, state_values[i]);
+    RegCloseKey(state_key);
+    ws_debug("Restored previous Windows proxy settings");
+}
+
+static void
+system_proxy_release(void)
+{
+    if (!proxy_counted_here)
+        return;
+    system_proxy_do_restore();
+}
+
+static void
+system_proxy_cleanup_postkill(void)
+{
+    /* Invoked in a fresh process via --extcap-cleanup-postkill. */
+    system_proxy_do_restore();
+}
+
+static bool
+system_proxy_apply(const char *bind_addr, uint16_t port)
+{
+    HKEY state_key = NULL, settings_key = NULL;
+    proxy_saved_t saved;
+    DWORD refcount = 0;
+    char proxy_host[64];
+    struct in_addr addr4;
+    char *server_utf8;
+    wchar_t *server_w;
+    bool ok = false;
+
+    if (proxy_counted_here)
+        return true;
+
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, PROXY_STATE_PATH, 0, NULL, 0,
+                        KEY_QUERY_VALUE | KEY_SET_VALUE, NULL,
+                        &state_key, NULL) != ERROR_SUCCESS)
+        return false;
+
+    if (proxy_read_dword(state_key, L"RefCount", &refcount) && refcount > 0) {
+        /* A previous capture was killed before it could restore:
+         * keep its saved settings as the ones to restore later. */
+        proxy_load_saved(state_key, &saved);
+        proxy_write_dword(state_key, L"RefCount", refcount + 1);
+    } else {
+        HKEY cur = NULL;
+
+        memset(&saved, 0, sizeof(saved));
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, PROXY_SETTINGS_PATH, 0,
+                          KEY_QUERY_VALUE, &cur) == ERROR_SUCCESS) {
+            saved.enable_exists = proxy_read_dword(cur, L"ProxyEnable", &saved.enable);
+            saved.server_exists = proxy_read_string(cur, L"ProxyServer", saved.server,
+                                                    G_N_ELEMENTS(saved.server));
+            saved.override_exists = proxy_read_string(cur, L"ProxyOverride",
+                                                      saved.override,
+                                                      G_N_ELEMENTS(saved.override));
+            RegCloseKey(cur);
+        }
+        proxy_save_saved(state_key, &saved);
+        proxy_write_dword(state_key, L"RefCount", 1);
+    }
+    proxy_counted_here = true;
+
+    /* How applications on this machine address this proxy.  A
+     * specific IPv4 bind address is used as-is; wildcard, IPv6 and
+     * hostname binds are addressed through 127.0.0.1. */
+    if (inet_pton(AF_INET, bind_addr, &addr4) == 1 &&
+        g_strcmp0(bind_addr, "0.0.0.0") != 0)
+        g_strlcpy(proxy_host, bind_addr, sizeof(proxy_host));
+    else
+        g_strlcpy(proxy_host, "127.0.0.1", sizeof(proxy_host));
+
+    server_utf8 = g_strdup_printf("%s:%u", proxy_host, (unsigned)port);
+    server_w = g_utf8_to_utf16(server_utf8, -1, NULL, NULL, NULL);
+    g_free(server_utf8);
+
+    if (server_w != NULL &&
+        RegOpenKeyExW(HKEY_CURRENT_USER, PROXY_SETTINGS_PATH, 0,
+                      KEY_SET_VALUE, &settings_key) == ERROR_SUCCESS) {
+        ok = proxy_write_dword(settings_key, L"ProxyEnable", 1);
+        ok = proxy_write_string(settings_key, L"ProxyServer", server_w) && ok;
+        if (saved.override_exists)
+            ok = proxy_write_string(settings_key, L"ProxyOverride", saved.override) && ok;
+        else
+            ok = proxy_write_string(settings_key, L"ProxyOverride", L"<local>") && ok;
+        RegCloseKey(settings_key);
+    }
+    g_free(server_w);
+    RegCloseKey(state_key);
+
+    if (ok) {
+        proxy_notify_changed();
+        atexit(system_proxy_release);
+        ws_debug("Windows per-user proxy set to %s:%u for this capture",
+                 proxy_host, (unsigned)port);
+    }
+    return ok;
+}
+
+#else /* !_WIN32 */
+
+static bool
+system_proxy_apply(const char *bind_addr, uint16_t port)
+{
+    (void)bind_addr;
+    (void)port;
+    return false;
+}
+
+static void
+system_proxy_release(void)
+{
+}
+
+static void
+system_proxy_cleanup_postkill(void)
+{
+}
+
+#endif /* _WIN32 */
+
 /* Data read from one side while RELAYing (or pipelined early data). */
 static void
 conn_on_readable(conn_t *conn, bool from_client)
@@ -1118,7 +1426,8 @@ conn_on_readable(conn_t *conn, bool from_client)
 }
 
 static void
-run_proxy(const char *fifo, const char *bind_addr, uint16_t port)
+run_proxy(const char *fifo, const char *bind_addr, uint16_t port,
+          bool set_system_proxy)
 {
     socket_handle_t listener = INVALID_SOCKET;
     GList *conns = NULL;
@@ -1157,6 +1466,11 @@ run_proxy(const char *fifo, const char *bind_addr, uint16_t port)
         return;
     }
     ws_debug("Proxy listening on %s:%u", bind_addr, port);
+
+    if (set_system_proxy && !system_proxy_apply(bind_addr, port)) {
+        ws_warning("Could not set the Windows per-user proxy; applications must be configured to use %s:%u manually",
+                   bind_addr, (unsigned)port);
+    }
 
     while (!extcap_end_application) {
         fd_set read_set, write_set;
@@ -1285,6 +1599,8 @@ run_proxy(const char *fifo, const char *bind_addr, uint16_t port)
         }
     }
 
+    system_proxy_release();
+
     for (GList *link = conns; link != NULL; link = link->next)
         conn_free(link->data);
     g_list_free(conns);
@@ -1301,6 +1617,7 @@ int main(int argc, char *argv[])
     char *err_msg = NULL;
     uint16_t port = 0;
     char *bind_addr = NULL;
+    bool set_system_proxy = true;
     extcap_parameters *extcap_conf = g_new0(extcap_parameters, 1);
     char *help_header;
 
@@ -1322,6 +1639,11 @@ int main(int argc, char *argv[])
     extcap_base_register_interface(extcap_conf, PROXYDUMP_EXTCAP_INTERFACE,
                                    "SOCKS5 proxy capture (no driver, no admin)",
                                    PROXYDUMP_DLT, "Raw IP");
+    /* Wireshark terminates this process when the capture is stopped
+     * and then re-invokes it with --extcap-cleanup-postkill, which is
+     * where the saved Windows proxy settings are restored from. */
+    extcap_base_register_cleanup_postkill_cb(extcap_conf,
+                                             system_proxy_cleanup_postkill);
 
     help_header = ws_strdup_printf(
         " %s --extcap-interfaces\n"
@@ -1338,6 +1660,7 @@ int main(int argc, char *argv[])
     extcap_help_add_option(extcap_conf, "--version", "print the version");
     extcap_help_add_option(extcap_conf, "--port <port>", "loopback proxy listen port");
     extcap_help_add_option(extcap_conf, "--bind <address>", "address to listen on (default loopback)");
+    extcap_help_add_option(extcap_conf, "--no-system-proxy", "do not change the per-user Windows proxy settings while capturing");
 
     if (argc == 1) {
         help(extcap_conf);
@@ -1364,6 +1687,9 @@ int main(int argc, char *argv[])
         case OPT_BIND:
             g_free(bind_addr);
             bind_addr = g_strdup(ws_optarg);
+            break;
+        case OPT_NO_SYSTEM_PROXY:
+            set_system_proxy = false;
             break;
         case ':':
             ws_warning("Option '%s' requires an argument", argv[ws_optind - 1]);
@@ -1409,13 +1735,15 @@ int main(int argc, char *argv[])
             ws_warning("Error: %s", err_msg);
             goto end;
         }
-        if (!extcap_base_register_graceful_shutdown_cb(extcap_conf, NULL)) {
+        if (!extcap_base_register_graceful_shutdown_cb(extcap_conf,
+                                                      system_proxy_release)) {
             ws_warning("ERROR: can't register graceful shutdown callback.");
             goto end;
         }
         run_proxy(extcap_conf->fifo,
                   bind_addr != NULL ? bind_addr : PROXYDUMP_DEFAULT_BIND,
-                  port != 0 ? port : PROXYDUMP_DEFAULT_PORT);
+                  port != 0 ? port : PROXYDUMP_DEFAULT_PORT,
+                  set_system_proxy);
         ws_cleanup_sockets();
         ret = EXIT_SUCCESS;
     }

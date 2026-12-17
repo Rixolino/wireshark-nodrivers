@@ -337,6 +337,10 @@ if(BUILD_proxydump)
 		${CMAKE_DL_LIBS}
 		${SOCKET_LIBRARY}
 	)
+	if(WIN32)
+		# InternetSetOption(), used to notify a system proxy change.
+		list(APPEND proxydump_LIBS wininet)
+	endif()
 	set(proxydump_FILES
 		proxydump.c
 	)
