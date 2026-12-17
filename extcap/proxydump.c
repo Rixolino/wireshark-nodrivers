@@ -25,7 +25,11 @@
  * packets (SYN/SYN-ACK/ACK handshake, data segments with correct
  * sequence numbers and checksums, FIN teardown) and writes them as
  * LINKTYPE_RAW packets to the extcap fifo, so the result dissects
- * like a normal capture in Wireshark.
+ * like a normal capture in Wireshark.  UDP datagrams relayed with
+ * SOCKS5 UDP ASSOCIATE (RFC 1928) are synthesised as IP/UDP packets
+ * likewise, in a per-association relay thread.  Inbound TCP
+ * connections accepted with SOCKS5 BIND are synthesised with a
+ * remote-initiated handshake.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -122,12 +126,40 @@ typedef enum {
     CONN_REQUEST,    /* SOCKS5 greeting consumed, waiting for the request */
     CONN_CONNECTING, /* upstream connect() in progress */
     CONN_RELAY,      /* established, relaying data */
+    CONN_UDP_ASSOC,  /* UDP ASSOCIATE established, control conn held open */
+    CONN_BIND_WAIT,  /* BIND listener waiting for an inbound connection */
     CONN_FAILED      /* reply queued, close once flushed */
 } conn_state_t;
+
+/* One UDP destination reached through a UDP ASSOCIATE relay. */
+typedef struct udp_flow {
+    struct sockaddr_storage client_addr; /* UDP client endpoint */
+    socklen_t               client_len;
+    socket_handle_t         upstream;    /* connected UDP socket to the destination */
+    struct sockaddr_storage dest_addr;
+    socklen_t               dest_len;
+    char                    dest_host[256];
+    uint16_t                dest_port;
+    uint16_t                ip_id;
+    struct udp_flow        *next;
+} udp_flow_t;
+
+/*
+ * A SOCKS5 UDP ASSOCIATE association: a UDP relay socket plus the
+ * per-destination flows created from the datagrams arriving on it.
+ * Owned and freed by its relay thread; the TCP control connection
+ * only signals it to stop (see conn_free).
+ */
+typedef struct udp_assoc {
+    socket_handle_t relay_sock; /* UDP socket clients send datagrams to */
+    volatile gint   stop;       /* set when the TCP control conn closes */
+    udp_flow_t     *flows;
+} udp_assoc_t;
 
 typedef struct conn {
     socket_handle_t client_sock;
     socket_handle_t upstream_sock;
+    socket_handle_t bind_sock; /* BIND listener while CONN_BIND_WAIT */
 
     conn_state_t state;
     bool http_mode;
@@ -147,6 +179,8 @@ typedef struct conn {
     bool client_shutdown;
     bool dead;
 
+    udp_assoc_t *udp_assoc; /* non-NULL in CONN_UDP_ASSOC state */
+
     /* Endpoint addresses, as seen on the upstream socket. */
     struct sockaddr_storage local_addr;  /* our address towards the server */
     struct sockaddr_storage remote_addr; /* the server */
@@ -160,6 +194,10 @@ typedef struct conn {
 static ws_cwstream *dump_fp;
 static uint64_t dump_bytes_written;
 static int dump_err;
+/* Serialises pcapng writes between the TCP loop and UDP relay threads. */
+static GMutex dump_mutex;
+/* Listen address of the running capture (for UDP ASSOCIATE relays). */
+static const char *proxy_listen_addr;
 
 static void
 help(extcap_parameters *extcap_conf)
@@ -398,6 +436,7 @@ emit_tcp(conn_t *conn, bool outbound,
     now_us = g_get_real_time();
     /* IDB tsresol is 6 (microseconds), so ts_mul must be 10^6:
      * the writer computes timestamp = sec * ts_mul + usec. */
+    g_mutex_lock(&dump_mutex);
     ok = pcapng_write_enhanced_packet_block(dump_fp, NULL,
                                             (time_t)(now_us / 1000000),
                                             (uint32_t)(now_us % 1000000),
@@ -407,6 +446,7 @@ emit_tcp(conn_t *conn, bool outbound,
                                             &dump_bytes_written, &dump_err);
     if (ok)
         ws_cwstream_flush(dump_fp, &dump_err);
+    g_mutex_unlock(&dump_mutex);
     g_free(pkt);
     return ok;
 }
@@ -447,6 +487,105 @@ emit_payload(conn_t *conn, bool from_client, const uint8_t *data, uint32_t len)
     }
 }
 
+/*
+ * Build one IP/UDP packet and write it to the pcapng fifo.  Used for
+ * datagrams relayed through SOCKS5 UDP ASSOCIATE.  Returns false
+ * (packet skipped, relaying unaffected) for mixed-family endpoints
+ * or payloads that do not fit in one IP packet.
+ */
+static bool
+emit_udp(bool outbound,
+         const struct sockaddr_storage *src, const struct sockaddr_storage *dst,
+         uint16_t ip_id,
+         const uint8_t *payload, uint32_t payload_len)
+{
+    const bool is_v4 = (src->ss_family == AF_INET);
+    const uint32_t ip_hlen = is_v4 ? 20 : 40;
+    const uint32_t udp_hlen = 8;
+    uint32_t total_len = ip_hlen + udp_hlen + payload_len;
+    uint8_t *pkt;
+    uint8_t srcb[16], dstb[16];
+    uint16_t sport, dport;
+    uint32_t sum;
+    uint16_t csum;
+    int64_t now_us;
+    bool ok;
+
+    if (dst->ss_family != src->ss_family)
+        return false;
+    if (total_len > 65535)
+        return false;
+    if (dump_fp == NULL)
+        return false;
+
+    pkt = g_try_new0(uint8_t, total_len);
+    if (pkt == NULL)
+        return false;
+    addr_to_bytes(src, srcb, &sport);
+    addr_to_bytes(dst, dstb, &dport);
+
+    uint8_t *ip = pkt;
+    if (is_v4) {
+        ip[0] = 0x45; /* version 4, IHL 5 */
+        ip[1] = 0;
+        phtonu16(ip + 2, (uint16_t)total_len);
+        phtonu16(ip + 4, ip_id);
+        phtonu16(ip + 6, 0x4000); /* DF set, no fragment offset */
+        ip[8] = 64;               /* TTL */
+        ip[9] = 17;               /* UDP */
+        memcpy(ip + 12, srcb, 4);
+        memcpy(ip + 16, dstb, 4);
+        phtonu16(ip + 10, cksum_finish(cksum_add(0, ip, 20)));
+    } else {
+        ip[0] = 0x60; /* version 6 */
+        phtonu16(ip + 4, (uint16_t)(udp_hlen + payload_len));
+        ip[6] = 17; /* next header: UDP */
+        ip[7] = 64; /* hop limit */
+        memcpy(ip + 8, srcb, 16);
+        memcpy(ip + 24, dstb, 16);
+    }
+
+    uint8_t *udp = ip + ip_hlen;
+    phtonu16(udp + 0, sport);
+    phtonu16(udp + 2, dport);
+    phtonu16(udp + 4, (uint16_t)(udp_hlen + payload_len));
+    /* checksum stays zero for now */
+    if (payload_len > 0)
+        memcpy(udp + udp_hlen, payload, payload_len);
+
+    /* UDP checksum with the pseudo-header (0 is transmitted as all-ones). */
+    sum = 0;
+    if (is_v4) {
+        sum = cksum_add(sum, srcb, 4);
+        sum = cksum_add(sum, dstb, 4);
+        sum += 17;
+        sum += (uint16_t)(udp_hlen + payload_len);
+    } else {
+        sum = cksum_add(sum, srcb, 16);
+        sum = cksum_add(sum, dstb, 16);
+        sum += (uint16_t)(udp_hlen + payload_len);
+        sum += 17;
+    }
+    sum = cksum_add(sum, udp, udp_hlen + payload_len);
+    csum = cksum_finish(sum);
+    phtonu16(udp + 6, csum != 0 ? csum : 0xffff);
+
+    now_us = g_get_real_time();
+    g_mutex_lock(&dump_mutex);
+    ok = pcapng_write_enhanced_packet_block(dump_fp, NULL,
+                                            (time_t)(now_us / 1000000),
+                                            (uint32_t)(now_us % 1000000),
+                                            total_len, total_len, 0, 1000000,
+                                            pkt, outbound ? 1 : 0,
+                                            NULL, 0,
+                                            &dump_bytes_written, &dump_err);
+    if (ok)
+        ws_cwstream_flush(dump_fp, &dump_err);
+    g_mutex_unlock(&dump_mutex);
+    g_free(pkt);
+    return ok;
+}
+
 /* ---------------------------------------------------------------- */
 /* Connection handling                                               */
 /* ---------------------------------------------------------------- */
@@ -458,6 +597,7 @@ conn_new(socket_handle_t client_sock)
 
     conn->client_sock = client_sock;
     conn->upstream_sock = INVALID_SOCKET;
+    conn->bind_sock = INVALID_SOCKET;
     conn->state = CONN_GREETING;
     conn->inbuf = g_byte_array_new();
     conn->to_client = g_byte_array_new();
@@ -471,10 +611,17 @@ conn_new(socket_handle_t client_sock)
 static void
 conn_free(conn_t *conn)
 {
+    if (conn->udp_assoc != NULL) {
+        /* The relay thread owns the association and frees it. */
+        g_atomic_int_set(&conn->udp_assoc->stop, 1);
+        conn->udp_assoc = NULL;
+    }
     if (conn->client_sock != INVALID_SOCKET)
         closesocket(conn->client_sock);
     if (conn->upstream_sock != INVALID_SOCKET)
         closesocket(conn->upstream_sock);
+    if (conn->bind_sock != INVALID_SOCKET)
+        closesocket(conn->bind_sock);
     g_byte_array_free(conn->inbuf, true);
     g_byte_array_free(conn->to_client, true);
     g_byte_array_free(conn->to_upstream, true);
@@ -681,6 +828,78 @@ conn_finish_connect(conn_t *conn)
     }
 }
 
+/* Defined with the listener code below; used for BIND listeners. */
+static bool setup_listener(const char *bind_addr, uint16_t port, socket_handle_t *out);
+
+/*
+ * SOCKS5 BIND (RFC 1928, section 4): listen for an inbound TCP
+ * connection (active FTP, IRC DCC, ...).  The first reply carries
+ * the listen address; when a peer connects, a second reply carries
+ * the peer address and relaying starts in both directions.
+ */
+static bool
+conn_bind_begin(conn_t *conn)
+{
+    struct sockaddr_storage bound;
+    socklen_t bound_len = sizeof(bound);
+    uint8_t addrbytes[16];
+    uint16_t bind_port;
+
+    if (!setup_listener(proxy_listen_addr != NULL ? proxy_listen_addr : "127.0.0.1",
+                        0, &conn->bind_sock))
+        return false;
+
+    memset(&bound, 0, sizeof(bound));
+    if (getsockname(conn->bind_sock, (struct sockaddr *)&bound, &bound_len) != 0) {
+        closesocket(conn->bind_sock);
+        conn->bind_sock = INVALID_SOCKET;
+        return false;
+    }
+    conn->local_addr = bound;
+    conn_socks_reply(conn, 0); /* first reply: BND.ADDR/PORT = listen address */
+    conn->state = CONN_BIND_WAIT;
+
+    addr_to_bytes(&bound, addrbytes, &bind_port);
+    ws_debug("BIND waiting for inbound connection on port %u", (unsigned)bind_port);
+    return true;
+}
+
+static void
+conn_bind_accept(conn_t *conn)
+{
+    socklen_t len = sizeof(conn->remote_addr);
+    struct sockaddr_storage save_local;
+
+    memset(&conn->remote_addr, 0, sizeof(conn->remote_addr));
+    conn->upstream_sock = accept(conn->bind_sock,
+                                 (struct sockaddr *)&conn->remote_addr, &len);
+    if (conn->upstream_sock == INVALID_SOCKET) {
+        if (!sock_would_block())
+            conn->dead = true;
+        return;
+    }
+    set_nonblocking(conn->upstream_sock);
+    closesocket(conn->bind_sock);
+    conn->bind_sock = INVALID_SOCKET;
+    conn_fill_local_addr(conn);
+
+    /* Inbound handshake: the remote endpoint initiates the flow. */
+    emit_server_data(conn, TCP_SYN, NULL, 0);
+    conn->server_seq += 1;
+    emit_client_data(conn, TCP_SYN | TCP_ACK, NULL, 0);
+    conn->client_seq += 1;
+    emit_server_data(conn, TCP_ACK, NULL, 0);
+
+    /* Second reply: BND.ADDR/PORT is the connected peer. */
+    save_local = conn->local_addr;
+    conn->local_addr = conn->remote_addr;
+    conn_socks_reply(conn, 0);
+    conn->local_addr = save_local;
+
+    g_byte_array_set_size(conn->inbuf, 0);
+    conn->state = CONN_RELAY;
+}
+
 /* Resolve host (either an IP literal handled by the caller, or a
  * name) and port into conn->remote_addr.  Returns false on failure.
  * NOTE: getaddrinfo() blocks; acceptable here because it only runs
@@ -707,6 +926,354 @@ resolve_target(conn_t *conn, const char *host, uint16_t port)
     return true;
 }
 
+/* ---------------------------------------------------------------- */
+/* SOCKS5 UDP ASSOCIATE relay (RFC 1928, section 6)                */
+/* ---------------------------------------------------------------- */
+
+static bool
+sockaddr_equal(const struct sockaddr_storage *a, socklen_t alen,
+               const struct sockaddr_storage *b, socklen_t blen)
+{
+    return alen == blen && memcmp(a, b, alen) == 0;
+}
+
+static bool
+create_udp_relay(const char *bind_addr, socket_handle_t *out, uint16_t *port_out)
+{
+    struct sockaddr_storage addr;
+    socklen_t addrlen;
+    int family;
+
+    memset(&addr, 0, sizeof(addr));
+    if (inet_pton(AF_INET, bind_addr, &((struct sockaddr_in *)&addr)->sin_addr) == 1) {
+        family = AF_INET;
+        addr.ss_family = AF_INET;
+        addrlen = sizeof(struct sockaddr_in);
+    } else if (inet_pton(AF_INET6, bind_addr,
+                         &((struct sockaddr_in6 *)&addr)->sin6_addr) == 1) {
+        family = AF_INET6;
+        addr.ss_family = AF_INET6;
+        addrlen = sizeof(struct sockaddr_in6);
+    } else {
+        return false;
+    }
+
+    *out = socket(family, SOCK_DGRAM, IPPROTO_UDP);
+    if (*out == INVALID_SOCKET)
+        return false;
+    if (bind(*out, (struct sockaddr *)&addr, addrlen) != 0) {
+        closesocket(*out);
+        *out = INVALID_SOCKET;
+        return false;
+    }
+    {
+        struct sockaddr_storage bound;
+        socklen_t bound_len = sizeof(bound);
+
+        memset(&bound, 0, sizeof(bound));
+        if (getsockname(*out, (struct sockaddr *)&bound, &bound_len) != 0) {
+            closesocket(*out);
+            *out = INVALID_SOCKET;
+            return false;
+        }
+        if (bound.ss_family == AF_INET)
+            *port_out = ntohs(((struct sockaddr_in *)&bound)->sin_port);
+        else
+            *port_out = ntohs(((struct sockaddr_in6 *)&bound)->sin6_port);
+    }
+    return true;
+}
+
+/* Relay one datagram received on the association's relay socket. */
+static void
+udp_assoc_on_datagram(udp_assoc_t *assoc, uint8_t *buf)
+{
+    struct sockaddr_storage client_addr;
+    socklen_t client_len = sizeof(client_addr);
+    int received = recvfrom(assoc->relay_sock, (char *)buf, 65536, 0,
+                            (struct sockaddr *)&client_addr, &client_len);
+    char host[256];
+    uint16_t port;
+    gsize header_len;
+    const uint8_t *payload;
+    uint32_t payload_len;
+    udp_flow_t *flow;
+
+    if (received < 10)
+        return;
+    if (buf[0] != 0 || buf[1] != 0)
+        return; /* RSV must be zero */
+    if (buf[2] != 0)
+        return; /* FRAG: fragmentation is not supported (deprecated) */
+
+    switch (buf[3]) {
+    case 1: /* IPv4 */
+        if (inet_ntop(AF_INET, buf + 4, host, sizeof(host)) == NULL)
+            return;
+        port = (uint16_t)((buf[8] << 8) | buf[9]);
+        header_len = 10;
+        break;
+    case 3: /* domain name */
+        if (buf[4] == 0 || received < 5 + buf[4] + 2)
+            return;
+        memcpy(host, buf + 5, buf[4]);
+        host[buf[4]] = '\0';
+        port = (uint16_t)((buf[5 + buf[4]] << 8) | buf[6 + buf[4]]);
+        header_len = 5 + buf[4] + 2;
+        break;
+    case 4: /* IPv6 */
+        if (received < 22 ||
+            inet_ntop(AF_INET6, buf + 4, host, sizeof(host)) == NULL)
+            return;
+        port = (uint16_t)((buf[20] << 8) | buf[21]);
+        header_len = 22;
+        break;
+    default:
+        return;
+    }
+    if (port == 0)
+        return;
+    payload = buf + header_len;
+    payload_len = received - (int)header_len;
+
+    for (flow = assoc->flows; flow != NULL; flow = flow->next) {
+        if (sockaddr_equal(&flow->client_addr, flow->client_len,
+                           &client_addr, client_len) &&
+            flow->dest_port == port && g_strcmp0(flow->dest_host, host) == 0)
+            break;
+    }
+    if (flow == NULL) {
+        struct addrinfo hints;
+        struct addrinfo *res = NULL;
+        char port_str[8];
+
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_DGRAM;
+        g_snprintf(port_str, sizeof(port_str), "%u", port);
+        if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL)
+            return;
+
+        flow = g_new0(udp_flow_t, 1);
+        memcpy(&flow->client_addr, &client_addr, client_len);
+        flow->client_len = client_len;
+        memcpy(&flow->dest_addr, res->ai_addr,
+               res->ai_addrlen < sizeof(flow->dest_addr) ?
+                   res->ai_addrlen : sizeof(flow->dest_addr));
+        flow->dest_len = (socklen_t)res->ai_addrlen;
+        g_strlcpy(flow->dest_host, host, sizeof(flow->dest_host));
+        flow->dest_port = port;
+        flow->ip_id = (uint16_t)g_random_int();
+        flow->upstream = socket(res->ai_family, SOCK_DGRAM, IPPROTO_UDP);
+        freeaddrinfo(res);
+        if (flow->upstream == INVALID_SOCKET ||
+            connect(flow->upstream, (struct sockaddr *)&flow->dest_addr,
+                    flow->dest_len) != 0) {
+            if (flow->upstream != INVALID_SOCKET)
+                closesocket(flow->upstream);
+            g_free(flow);
+            return;
+        }
+        flow->next = assoc->flows;
+        assoc->flows = flow;
+        ws_debug("UDP relay flow %s:%u created", flow->dest_host,
+                 (unsigned)flow->dest_port);
+    }
+
+    send(flow->upstream, (const char *)payload, (int)payload_len, 0);
+    emit_udp(true, &flow->client_addr, &flow->dest_addr, flow->ip_id++,
+             payload, payload_len);
+}
+
+/* Relay thread for one UDP ASSOCIATE association. */
+static gpointer
+udp_assoc_thread(gpointer data)
+{
+    udp_assoc_t *assoc = data;
+    uint8_t *buf = g_try_malloc(65536);
+    udp_flow_t *flow;
+
+    if (buf == NULL)
+        goto out;
+
+    while (g_atomic_int_get(&assoc->stop) == 0) {
+        fd_set read_set;
+        struct timeval timeout;
+        socket_handle_t highest = assoc->relay_sock;
+        int sel;
+
+        FD_ZERO(&read_set);
+        if (assoc->relay_sock != INVALID_SOCKET)
+            FD_SET(assoc->relay_sock, &read_set);
+        for (flow = assoc->flows; flow != NULL; flow = flow->next) {
+            FD_SET(flow->upstream, &read_set);
+            if (flow->upstream > highest)
+                highest = flow->upstream;
+        }
+
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 200000;
+#ifdef _WIN32
+        sel = select(0, &read_set, NULL, NULL, &timeout);
+#else
+        sel = select((int)highest + 1, &read_set, NULL, NULL, &timeout);
+#endif
+        if (sel < 0) {
+            if (sock_would_block() || errno == EINTR)
+                continue;
+            break;
+        }
+        if (sel == 0)
+            continue;
+
+        if (assoc->relay_sock != INVALID_SOCKET &&
+            FD_ISSET(assoc->relay_sock, &read_set))
+            udp_assoc_on_datagram(assoc, buf);
+
+        /* Replies on the per-destination upstream sockets. */
+        udp_flow_t **pp = &assoc->flows;
+
+        while (*pp != NULL) {
+            flow = *pp;
+            if (!FD_ISSET(flow->upstream, &read_set)) {
+                pp = &flow->next;
+                continue;
+            }
+            {
+                int received = recv(flow->upstream, (char *)buf, 65536, 0);
+
+                if (received < 0 && !sock_would_block()) {
+                    /* e.g. ICMP port unreachable on a connected socket */
+                    closesocket(flow->upstream);
+                    *pp = flow->next;
+                    g_free(flow);
+                    continue;
+                }
+                if (received >= 0) {
+                    uint8_t hdr[262];
+                    gsize hdr_len = 0;
+                    uint8_t *out;
+                    gsize out_len;
+
+                    hdr[0] = 0;
+                    hdr[1] = 0;
+                    hdr[2] = 0;
+                    if (flow->dest_addr.ss_family == AF_INET) {
+                        hdr[3] = 1;
+                        memcpy(hdr + 4, &((struct sockaddr_in *)&flow->dest_addr)->sin_addr, 4);
+                        phtonu16(hdr + 8, flow->dest_port);
+                        hdr_len = 10;
+                    } else if (flow->dest_addr.ss_family == AF_INET6) {
+                        hdr[3] = 4;
+                        memcpy(hdr + 4, &((struct sockaddr_in6 *)&flow->dest_addr)->sin6_addr, 16);
+                        phtonu16(hdr + 20, flow->dest_port);
+                        hdr_len = 22;
+                    } else {
+                        gsize hlen = strlen(flow->dest_host);
+
+                        hdr[3] = 3;
+                        hdr[4] = (uint8_t)hlen;
+                        memcpy(hdr + 5, flow->dest_host, hlen);
+                        phtonu16(hdr + 5 + hlen, flow->dest_port);
+                        hdr_len = 5 + hlen + 2;
+                    }
+
+                    out_len = hdr_len + (gsize)received;
+                    out = g_try_malloc(out_len);
+                    if (out != NULL) {
+                        memcpy(out, hdr, hdr_len);
+                        if (received > 0)
+                            memcpy(out + hdr_len, buf, received);
+                        sendto(assoc->relay_sock, (const char *)out,
+                               (int)out_len, 0,
+                               (struct sockaddr *)&flow->client_addr,
+                               flow->client_len);
+                        g_free(out);
+                    }
+                    emit_udp(false, &flow->dest_addr, &flow->client_addr,
+                             flow->ip_id++, buf, (uint32_t)received);
+                }
+            }
+            pp = &flow->next;
+        }
+    }
+
+out:
+    if (assoc->relay_sock != INVALID_SOCKET)
+        closesocket(assoc->relay_sock);
+    while (assoc->flows != NULL) {
+        udp_flow_t *next = assoc->flows->next;
+
+        closesocket(assoc->flows->upstream);
+        g_free(assoc->flows);
+        assoc->flows = next;
+    }
+    g_free(buf);
+    g_free(assoc);
+    return NULL;
+}
+
+/*
+ * Start a UDP ASSOCIATE relay for conn and queue the success reply
+ * carrying the relay address.  The caller sets CONN_UDP_ASSOC.
+ */
+static bool
+udp_assoc_begin(conn_t *conn)
+{
+    udp_assoc_t *assoc = g_new0(udp_assoc_t, 1);
+    uint16_t relay_port = 0;
+    uint8_t reply[22];
+    gsize reply_len;
+    struct in_addr addr4;
+    struct in6_addr addr6;
+    GThread *thread;
+
+    assoc->relay_sock = INVALID_SOCKET;
+    if (!create_udp_relay(proxy_listen_addr != NULL ? proxy_listen_addr : "127.0.0.1",
+                          &assoc->relay_sock, &relay_port)) {
+        g_free(assoc);
+        return false;
+    }
+
+    thread = g_thread_new("proxydump-udp-assoc", udp_assoc_thread, assoc);
+    if (thread == NULL) {
+        closesocket(assoc->relay_sock);
+        g_free(assoc);
+        return false;
+    }
+    g_thread_unref(thread);
+    conn->udp_assoc = assoc;
+
+    reply[0] = 5; /* VER */
+    reply[1] = 0; /* REP: succeeded */
+    reply[2] = 0; /* RSV */
+    if (inet_pton(AF_INET, proxy_listen_addr, &addr4) == 1 &&
+        g_strcmp0(proxy_listen_addr, "0.0.0.0") != 0) {
+        reply[3] = 1;
+        memcpy(reply + 4, &addr4, 4);
+        reply_len = 10;
+    } else if (proxy_listen_addr != NULL &&
+               inet_pton(AF_INET6, proxy_listen_addr, &addr6) == 1 &&
+               g_strcmp0(proxy_listen_addr, "::") != 0) {
+        reply[3] = 4;
+        memcpy(reply + 4, &addr6, 16);
+        reply_len = 22;
+    } else {
+        reply[3] = 1;
+        reply[4] = 127;
+        reply[5] = 0;
+        reply[6] = 0;
+        reply[7] = 1;
+        reply_len = 10;
+    }
+    phtonu16(reply + reply_len - 2, relay_port);
+    queue_bytes(conn->to_client, &conn->to_client_off, reply, reply_len);
+    ws_debug("UDP ASSOCIATE relay on %s:%u",
+             proxy_listen_addr != NULL ? proxy_listen_addr : "127.0.0.1",
+             (unsigned)relay_port);
+    return true;
+}
+
 /*
  * Parse as much of the handshake as the buffered bytes allow.
  * Returns false if the connection should be dropped at once.
@@ -717,7 +1284,8 @@ conn_parse_handshake(conn_t *conn)
     uint8_t *buf = conn->inbuf->data;
     guint len = conn->inbuf->len;
 
-    if (conn->state == CONN_FAILED || conn->state == CONN_RELAY)
+    if (conn->state == CONN_FAILED || conn->state == CONN_RELAY ||
+        conn->state == CONN_UDP_ASSOC || conn->state == CONN_BIND_WAIT)
         return true;
     if (len == 0)
         return true;
@@ -911,9 +1479,9 @@ conn_parse_handshake(conn_t *conn)
         return true;
     if (buf[0] != 5)
         return false;
-    if (buf[1] != 1) {
-        /* Only CONNECT is supported; BIND/UDP ASSOCIATE are not:
-         * relaying them would need a second capture path. */
+    uint8_t cmd = buf[1];
+    if (cmd != 1 && cmd != 2 && cmd != 3) {
+        /* CONNECT, BIND and UDP ASSOCIATE are all supported. */
         conn->state = CONN_FAILED;
         conn_socks_reply(conn, 7);
         return true;
@@ -957,7 +1525,8 @@ conn_parse_handshake(conn_t *conn)
         conn_socks_reply(conn, 8);
         return true;
     }
-    if (port == 0) {
+    if (port == 0 && cmd == 1) {
+        /* UDP ASSOCIATE requests normally carry DST.PORT 0. */
         conn->state = CONN_FAILED;
         conn_socks_reply(conn, 8);
         return true;
@@ -968,6 +1537,32 @@ conn_parse_handshake(conn_t *conn)
     if (rest > 0)
         memmove(buf, buf + need, rest);
     g_byte_array_set_size(conn->inbuf, (guint)rest);
+
+    if (cmd == 3) {
+        /* UDP ASSOCIATE: the requested DST.ADDR/DST.PORT (usually
+         * 0.0.0.0:0) are ignored; the reply carries the relay
+         * address.  The TCP connection stays open as the control
+         * channel, and the association lives as long as it does. */
+        if (!udp_assoc_begin(conn)) {
+            conn->state = CONN_FAILED;
+            conn_socks_reply(conn, 1);
+            return true;
+        }
+        conn->state = CONN_UDP_ASSOC;
+        return true;
+    }
+
+    if (cmd == 2) {
+        /* BIND: listen for an inbound connection.  The requested
+         * DST.ADDR/DST.PORT name the expected peer; like many
+         * servers, the expected peer is not enforced. */
+        if (!conn_bind_begin(conn)) {
+            conn->state = CONN_FAILED;
+            conn_socks_reply(conn, 1);
+            return true;
+        }
+        return true;
+    }
 
     if (!resolve_target(conn, host, port)) {
         conn->state = CONN_FAILED;
@@ -1392,6 +1987,10 @@ conn_on_readable(conn_t *conn, bool from_client)
         return;
     received = recv(sock, (char *)buf, sizeof(buf), 0);
     if (received > 0) {
+        if (conn->state == CONN_UDP_ASSOC || conn->state == CONN_BIND_WAIT) {
+            /* Control channel carries no stream data in these states. */
+            return;
+        }
         if (conn->state == CONN_RELAY) {
             conn_relay_chunk(conn, from_client, buf, (gsize)received);
         } else if (from_client) {
@@ -1465,6 +2064,7 @@ run_proxy(const char *fifo, const char *bind_addr, uint16_t port,
         ws_cwstream_close(dump_fp, NULL);
         return;
     }
+    proxy_listen_addr = bind_addr;
     ws_debug("Proxy listening on %s:%u", bind_addr, port);
 
     if (set_system_proxy && !system_proxy_apply(bind_addr, port)) {
@@ -1509,11 +2109,16 @@ run_proxy(const char *fifo, const char *bind_addr, uint16_t port,
                         FD_SET(conn->upstream_sock, &write_set);
                 }
             }
+            if (conn->state == CONN_BIND_WAIT &&
+                conn->bind_sock != INVALID_SOCKET)
+                FD_SET(conn->bind_sock, &read_set);
 #ifndef _WIN32
             if (conn->client_sock > highest)
                 highest = conn->client_sock;
             if (conn->upstream_sock > highest)
                 highest = conn->upstream_sock;
+            if (conn->bind_sock > highest)
+                highest = conn->bind_sock;
 #endif
         }
 
@@ -1564,6 +2169,11 @@ run_proxy(const char *fifo, const char *bind_addr, uint16_t port,
                 conn_finish_connect(conn);
             }
 
+            if (!conn->dead && conn->state == CONN_BIND_WAIT &&
+                conn->bind_sock != INVALID_SOCKET &&
+                FD_ISSET(conn->bind_sock, &read_set))
+                conn_bind_accept(conn);
+
             if (!conn->dead && FD_ISSET(conn->client_sock, &read_set))
                 conn_on_readable(conn, true);
             if (!conn->dead && conn->upstream_sock != INVALID_SOCKET &&
@@ -1605,6 +2215,9 @@ run_proxy(const char *fifo, const char *bind_addr, uint16_t port,
         conn_free(link->data);
     g_list_free(conns);
     closesocket(listener);
+    /* Give UDP relay threads a moment to observe their stop flag
+     * and finish before the capture file is closed under them. */
+    g_usleep(300000);
     ws_cwstream_close(dump_fp, NULL);
     dump_fp = NULL;
 }

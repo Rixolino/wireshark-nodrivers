@@ -48,11 +48,14 @@ from all three).
 
 Limitations, honestly: only traffic an application explicitly sends
 through the proxy is captured (nothing promiscuous, no other hosts,
-no traffic of applications that ignore proxy settings), only TCP
-CONNECT is supported (SOCKS5 BIND and UDP ASSOCIATE are refused),
-and TLS stays encrypted on the wire - use the application's own
-keylog file if you need the plaintext.  If you need everything on
-an interface, Npcap is the supported solution.
+no traffic of applications that ignore proxy settings).  TCP
+CONNECT (any protocol over TCP: TLS, SSH, ...), SOCKS5 BIND
+(inbound TCP connections, e.g. active FTP) and SOCKS5 UDP
+ASSOCIATE (UDP: DNS, QUIC/HTTP3, DTLS, ...) are supported.
+Payloads inside TLS/QUIC stay encrypted on the
+wire - use the application's own keylog file if you need the
+plaintext.  If you need everything on an interface, Npcap is the
+supported solution.
 
 
 1. Using the "pktmondump" extcap (no driver; reading needs no admin)
