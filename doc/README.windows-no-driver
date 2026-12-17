@@ -58,12 +58,18 @@ OpenSSL): proxydump generates a per-user CA on first use
 CurrentUser Root store, and terminates TLS with per-host leaf
 certificates, so decrypted HTTP requests (GET/POST/...) dissect
 in Wireshark with no browser configuration and no keylog file.
-Intercepted connections are downgraded to HTTP/1.1, STARTTLS
-upgrades are not intercepted (they stay opaque tunnels), and
-applications with certificate pinning may refuse the connection.
+Intercepted TLS connections are downgraded to HTTP/1.1 when the
+protocol is HTTP.  STARTTLS upgrades are intercepted too (SMTP
+25/587, IMAP 143, POP3 110, FTP 21, NNTP 119, XMPP 5222 and
+PostgreSQL 5432): the plaintext negotiation is captured as-is
+and the upgraded stream is decrypted like implicit TLS.
+Applications with certificate pinning may refuse the connection.
 Use the "Don't decrypt HTTPS (no MITM)" interface option to
-tunnel TLS opaquely instead.  Payloads inside QUIC (UDP) stay
-encrypted.  If you need everything on an interface, Npcap is the
+tunnel TLS opaquely instead.  Not interceptable in user mode
+without a driver or the endpoints' keys (the datagrams are still
+captured, bodies stay encrypted): QUIC and DTLS payloads, SSH,
+IPsec/IKE, WireGuard, and non-TCP/UDP protocols such as ICMP.
+If you need everything on an interface, Npcap is the
 supported solution.
 
 

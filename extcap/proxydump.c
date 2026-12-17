@@ -75,6 +75,7 @@
 #include <app/application_flavor.h>
 
 #include <glib.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -955,9 +956,12 @@ conn_bind_accept(conn_t *conn)
  * and installs into the CurrentUser Root store (no administrator
  * rights).  The decrypted plaintext is relayed between the two TLS
  * sessions and emitted as the captured payload, so HTTP requests
- * (GET/POST/...) dissect in Wireshark exactly like a plaintext
- * capture.  Non-TLS CONNECT conns are handed to the same relay
- * thread and tunnelled opaquely.
+ * (GET/POST/...) - and any other plaintext protocol inside TLS -
+ * dissect in Wireshark exactly like a plaintext capture.
+ * Protocols that upgrade from plaintext with STARTTLS (SMTP,
+ * IMAP, POP3, FTP, NNTP, XMPP, PostgreSQL) are detected mid-stream
+ * and upgraded the same way.  Other CONNECT conns are handed to
+ * the same relay thread and tunnelled opaquely.
  */
 #ifdef HAVE_OPENSSL_MITM
 
@@ -1543,6 +1547,273 @@ conn_mitm_loop(conn_t *conn, SSL *client_ssl, SSL *upstream_ssl)
 }
 
 /*
+ * Run the client-side (server) and upstream (client) TLS handshakes
+ * for an MITM connection to conn->target_host.  On success, returns
+ * true and hands over both SSL objects (still blocking sockets);
+ * on failure, both are freed and false is returned.
+ */
+static bool
+conn_mitm_handshake(conn_t *conn, SSL **client_ssl_out, SSL **upstream_ssl_out)
+{
+    SSL_CTX *leaf = mitm_leaf_ctx(conn->target_host);
+    SSL *client_ssl = NULL, *upstream_ssl = NULL;
+    static const unsigned char alpn[] =
+        { 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+    struct in_addr addr4;
+    struct in6_addr addr6;
+    bool is_ip;
+    char errbuf[256];
+    int accept_rc, connect_rc;
+
+    *client_ssl_out = NULL;
+    *upstream_ssl_out = NULL;
+    if (leaf == NULL)
+        return false;
+
+    is_ip = inet_pton(AF_INET, conn->target_host, &addr4) == 1 ||
+            inet_pton(AF_INET6, conn->target_host, &addr6) == 1;
+    client_ssl = SSL_new(leaf);
+    upstream_ssl = SSL_new(mitm_upstream_ctx);
+    if (client_ssl == NULL || upstream_ssl == NULL) {
+        if (client_ssl != NULL)
+            SSL_free(client_ssl);
+        if (upstream_ssl != NULL)
+            SSL_free(upstream_ssl);
+        return false;
+    }
+    SSL_set_fd(client_ssl, (int)(uintptr_t)conn->client_sock);
+    SSL_set_fd(upstream_ssl, (int)(uintptr_t)conn->upstream_sock);
+    if (!is_ip)
+        SSL_set_tlsext_host_name(upstream_ssl, conn->target_host);
+    SSL_set_alpn_protos(upstream_ssl, alpn, sizeof(alpn));
+
+    accept_rc = SSL_accept(client_ssl);
+    connect_rc = (accept_rc == 1) ? SSL_connect(upstream_ssl) : 0;
+    if (accept_rc == 1 && connect_rc == 1) {
+        *client_ssl_out = client_ssl;
+        *upstream_ssl_out = upstream_ssl;
+        return true;
+    }
+    ERR_error_string_n(ERR_get_error(), errbuf, sizeof(errbuf));
+    ws_debug("MITM handshake with %s failed: %s",
+             conn->target_host, errbuf);
+    SSL_free(client_ssl);
+    SSL_free(upstream_ssl);
+    return false;
+}
+
+static bool
+send_all(socket_handle_t sock, const uint8_t *data, gsize len)
+{
+    gsize off = 0;
+
+    while (off < len) {
+        int w = send(sock, (const char *)data + off, (int)(len - off), 0);
+
+        if (w <= 0)
+            return false;
+        off += (gsize)w;
+    }
+    return true;
+}
+
+static bool
+mem_contains_ci(const uint8_t *hay, gsize haylen,
+                const char *needle, gsize needle_len)
+{
+    gsize i, j;
+
+    if (needle_len == 0 || haylen < needle_len)
+        return false;
+    for (i = 0; i + needle_len <= haylen; i++) {
+        for (j = 0; j < needle_len; j++) {
+            if (tolower(hay[i + j]) != tolower((unsigned char)needle[j]))
+                break;
+        }
+        if (j == needle_len)
+            return true;
+    }
+    return false;
+}
+
+static void
+scan_append(GByteArray *scan, const uint8_t *data, gsize len)
+{
+    gsize i;
+
+    for (i = 0; i < len; i++) {
+        uint8_t lc = (uint8_t)tolower(data[i]);
+
+        g_byte_array_append(scan, &lc, 1);
+    }
+    if (scan->len > 256) {
+        memmove(scan->data, scan->data + scan->len - 128, 128);
+        g_byte_array_set_size(scan, 128);
+    }
+}
+
+/*
+ * STARTTLS upgrade triggers by protocol: the client command that
+ * requests the upgrade and a substring of the server's approval
+ * response, after which TLS starts on the same connection.
+ * PostgreSQL's trigger is binary (the 8-byte SSLRequest) and its
+ * approval is the single byte 'S', handled specially below.
+ */
+typedef struct {
+    uint16_t    port;
+    const char *client_trig;
+    gsize       client_trig_len;
+    const char *server_trig;
+    gsize       server_trig_len;
+} starttls_proto_t;
+
+static const starttls_proto_t starttls_protos[] = {
+    { 21,   "auth tls",    8,  "234",       3 },  /* FTP */
+    { 25,   "starttls",    8,  "220",       3 },  /* SMTP */
+    { 587,  "starttls",    8,  "220",       3 },  /* SMTP submission */
+    { 110,  "stls",        4,  "+ok",       3 },  /* POP3 */
+    { 119,  "starttls",    8,  "382",       3 },  /* NNTP */
+    { 143,  "starttls",    8,  "begin tls", 9 },  /* IMAP */
+    { 5222, "<starttls",   10, "<proceed",  8 },  /* XMPP */
+    { 5269, "<starttls",   10, "<proceed",  8 },  /* XMPP server-to-server */
+    { 5432, "\x00\x00\x00\x08\x04\xd2\x16\x2f", 8, "s", 1 }, /* PostgreSQL */
+};
+
+/*
+ * Relay a plaintext-to-TLS upgrading connection (STARTTLS) until
+ * the upgrade completes, then continue it as an MITM connection.
+ * Returns 1 when the connection is finished (upgraded and relayed
+ * to EOF, or EOF/error before any upgrade), 0 when the caller
+ * should fall back to plain relay pumps (not a STARTTLS port, or
+ * too much plaintext passed without an upgrade).  Everything
+ * relayed here is also emitted as captured payload, so the
+ * pre-TLS commands dissect in plaintext and the rest as decrypt­ed
+ * protocol data on the original ports.
+ */
+static int
+conn_starttls_relay(conn_t *conn)
+{
+    const starttls_proto_t *proto = NULL;
+    GByteArray *scan_c, *scan_s;
+    bool client_seen = false;
+    size_t pre_tls = 0;
+    unsigned i;
+    uint8_t buf[4096];
+    int result = 0;
+
+    for (i = 0; i < G_N_ELEMENTS(starttls_protos); i++) {
+        if (starttls_protos[i].port == conn->target_port) {
+            proto = &starttls_protos[i];
+            break;
+        }
+    }
+    if (proto == NULL)
+        return 0;
+
+    scan_c = g_byte_array_new();
+    scan_s = g_byte_array_new();
+
+    for (;;) {
+        fd_set read_set;
+        struct timeval tv;
+        socket_handle_t highest = conn->client_sock;
+        int sel;
+
+        if (conn->upstream_sock > highest)
+            highest = conn->upstream_sock;
+        FD_ZERO(&read_set);
+        FD_SET(conn->client_sock, &read_set);
+        FD_SET(conn->upstream_sock, &read_set);
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;
+#ifdef _WIN32
+        sel = select(0, &read_set, NULL, NULL, &tv);
+#else
+        sel = select((int)highest + 1, &read_set, NULL, NULL, &tv);
+#endif
+        if (sel < 0) {
+            if (sock_would_block() || errno == EINTR)
+                continue;
+            result = 1;
+            break;
+        }
+        if (sel == 0)
+            continue;
+
+        if (FD_ISSET(conn->client_sock, &read_set)) {
+            int n = (int)recv(conn->client_sock, (char *)buf,
+                              sizeof(buf), 0);
+
+            if (n <= 0) {
+                result = 1;
+                break;
+            }
+            emit_payload(conn, true, buf, (uint32_t)n);
+            scan_append(scan_c, buf, (gsize)n);
+            if (!client_seen &&
+                mem_contains_ci(scan_c->data, scan_c->len,
+                                proto->client_trig,
+                                proto->client_trig_len)) {
+                client_seen = true;
+                g_byte_array_set_size(scan_s, 0);
+            }
+            if (!send_all(conn->upstream_sock, buf, (gsize)n)) {
+                result = 1;
+                break;
+            }
+            pre_tls += (size_t)n;
+        }
+
+        if (FD_ISSET(conn->upstream_sock, &read_set)) {
+            int n = (int)recv(conn->upstream_sock, (char *)buf,
+                              sizeof(buf), 0);
+            bool upgraded = false;
+
+            if (n <= 0) {
+                result = 1;
+                break;
+            }
+            emit_payload(conn, false, buf, (uint32_t)n);
+            if (client_seen) {
+                if (proto->port == 5432) {
+                    upgraded = (buf[0] == 'S');
+                } else {
+                    scan_append(scan_s, buf, (gsize)n);
+                    upgraded = mem_contains_ci(scan_s->data, scan_s->len,
+                                               proto->server_trig,
+                                               proto->server_trig_len);
+                }
+            }
+            if (!send_all(conn->client_sock, buf, (gsize)n)) {
+                result = 1;
+                break;
+            }
+            pre_tls += (size_t)n;
+            if (upgraded) {
+                SSL *cssl = NULL, *ussl = NULL;
+
+                if (conn_mitm_handshake(conn, &cssl, &ussl)) {
+                    conn_mitm_loop(conn, cssl, ussl);
+                    SSL_free(cssl);
+                    SSL_free(ussl);
+                }
+                result = 1;
+                break;
+            }
+        }
+
+        if (pre_tls > 262144) {
+            result = 0; /* give up detecting; plain relay from here */
+            break;
+        }
+    }
+
+    g_byte_array_free(scan_c, true);
+    g_byte_array_free(scan_s, true);
+    return result;
+}
+
+/*
  * Relay thread for one CONNECT connection handed off from the main
  * loop.  Owns the conn and frees it with conn_free() at the end.
  */
@@ -1587,51 +1858,13 @@ conn_relay_thread(gpointer data)
 
     if (mitm_ready && !conn->mitm_disabled && have_peek && peek == 0x16 &&
         conn->target_host[0] != '\0') {
-        SSL_CTX *leaf = mitm_leaf_ctx(conn->target_host);
-
-        if (leaf != NULL) {
-            static const unsigned char alpn[] =
-                { 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
-            struct in_addr addr4;
-            struct in6_addr addr6;
-            bool is_ip = inet_pton(AF_INET, conn->target_host, &addr4) == 1 ||
-                         inet_pton(AF_INET6, conn->target_host, &addr6) == 1;
-            char errbuf[256];
-
-            client_ssl = SSL_new(leaf);
-            upstream_ssl = SSL_new(mitm_upstream_ctx);
-            if (client_ssl != NULL && upstream_ssl != NULL) {
-                SSL_set_fd(client_ssl, (int)(uintptr_t)conn->client_sock);
-                SSL_set_fd(upstream_ssl, (int)(uintptr_t)conn->upstream_sock);
-                if (!is_ip)
-                    SSL_set_tlsext_host_name(upstream_ssl, conn->target_host);
-                SSL_set_alpn_protos(upstream_ssl, alpn, sizeof(alpn));
-
-                {
-                    int accept_rc = SSL_accept(client_ssl);
-                    int connect_rc = (accept_rc == 1) ?
-                        SSL_connect(upstream_ssl) : 0;
-
-                    if (accept_rc == 1 && connect_rc == 1) {
-                        use_mitm = true;
-                    } else {
-                        ERR_error_string_n(ERR_get_error(), errbuf,
-                                           sizeof(errbuf));
-                        ws_debug("MITM handshake with %s failed: %s",
-                                 conn->target_host, errbuf);
-                    }
-                }
-            }
-            if (!use_mitm) {
-                /* ClientHello bytes are consumed; cannot fall back. */
-                if (client_ssl != NULL)
-                    SSL_free(client_ssl);
-                if (upstream_ssl != NULL)
-                    SSL_free(upstream_ssl);
-                conn_emit_teardown(conn);
-                conn_free(conn);
-                return NULL;
-            }
+        if (conn_mitm_handshake(conn, &client_ssl, &upstream_ssl)) {
+            use_mitm = true;
+        } else {
+            /* ClientHello bytes are consumed; cannot fall back. */
+            conn_emit_teardown(conn);
+            conn_free(conn);
+            return NULL;
         }
     }
 
@@ -1639,6 +1872,9 @@ conn_relay_thread(gpointer data)
         conn_mitm_loop(conn, client_ssl, upstream_ssl);
         SSL_free(client_ssl);
         SSL_free(upstream_ssl);
+    } else if (mitm_ready && !conn->mitm_disabled &&
+               conn_starttls_relay(conn)) {
+        /* STARTTLS upgrade handled (and relayed) inside. */
     } else {
         /* Raw relay in two pump threads (non-TLS connections). */
         pump_c2s.conn = conn;
