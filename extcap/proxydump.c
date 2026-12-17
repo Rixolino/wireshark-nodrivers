@@ -47,6 +47,19 @@
 #ifdef _WIN32
 #include <wininet.h>
 #endif
+#ifdef HAVE_OPENSSL_MITM
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#ifdef _WIN32
+#include <wincrypt.h>
+/* wincrypt.h defines X509_NAME as a macro, hiding the OpenSSL type. */
+#undef X509_NAME
+#endif
+#endif
 
 #include <extcap/extcap-base.h>
 
@@ -108,7 +121,8 @@ enum {
     OPT_VERSION,
     OPT_PORT,
     OPT_BIND,
-    OPT_NO_SYSTEM_PROXY
+    OPT_NO_SYSTEM_PROXY,
+    OPT_NO_MITM
 };
 
 static const struct ws_option longopts[] = {
@@ -118,6 +132,7 @@ static const struct ws_option longopts[] = {
     { "port",    ws_required_argument, NULL, OPT_PORT },
     { "bind",    ws_required_argument, NULL, OPT_BIND },
     { "no-system-proxy", ws_no_argument, NULL, OPT_NO_SYSTEM_PROXY },
+    { "no-mitm", ws_no_argument, NULL, OPT_NO_MITM },
     { 0, 0, 0, 0 }
 };
 
@@ -178,6 +193,13 @@ typedef struct conn {
     bool upstream_shutdown; /* shutdown(SHUT_WR) already done */
     bool client_shutdown;
     bool dead;
+    bool is_bind;          /* arrived via SOCKS5 BIND accept */
+    bool handed_off;       /* owned by a relay thread (CONNECT conns) */
+    bool handoff_failed;   /* thread creation failed once */
+    bool mitm_disabled;    /* CONNECT data was pipelined; tunnel only */
+
+    char     target_host[256]; /* CONNECT destination, for MITM certs */
+    uint16_t target_port;
 
     udp_assoc_t *udp_assoc; /* non-NULL in CONN_UDP_ASSOC state */
 
@@ -232,6 +254,11 @@ list_config(const char *interface)
         "{type=boolflag}{default=false}"
         "{tooltip=By default, while capturing, the per-user Windows proxy is pointed at this proxy (no administrator rights needed) and restored afterwards. Check to leave the system settings untouched}"
         "{group=Capture}\n", inc++);
+    printf("arg {number=%u}{call=--no-mitm}"
+        "{display=Don't decrypt HTTPS (no MITM)}"
+        "{type=boolflag}{default=false}"
+        "{tooltip=By default HTTPS is intercepted (MITM) with a per-user CA generated on first use, so decrypted HTTP requests are visible in the capture; the CA is installed in the CurrentUser Root store. Check to tunnel TLS opaquely instead}"
+        "{group=Capture}\n", inc++);
 
     extcap_config_debug(&inc);
     return EXIT_SUCCESS;
@@ -271,6 +298,19 @@ set_nonblocking(socket_handle_t sock)
     if (flags < 0)
         return false;
     return fcntl(sock, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+}
+
+static void
+set_blocking(socket_handle_t sock)
+{
+#ifdef _WIN32
+    unsigned long blocking = 0;
+    ioctlsocket(sock, FIONBIO, &blocking);
+#else
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0)
+        fcntl(sock, F_SETFL, flags & ~O_NONBLOCK);
 #endif
 }
 
@@ -755,6 +795,7 @@ conn_start_connect(conn_t *conn)
         else
             conn_socks_reply(conn, 0);
         if (conn->inbuf->len > 0) {
+            conn->mitm_disabled = true; /* pipelined bytes go out raw */
             emit_payload(conn, true, conn->inbuf->data, conn->inbuf->len);
             queue_bytes(conn->to_upstream, &conn->to_upstream_off,
                         conn->inbuf->data, conn->inbuf->len);
@@ -868,6 +909,8 @@ static void
 conn_bind_accept(conn_t *conn)
 {
     socklen_t len = sizeof(conn->remote_addr);
+
+    conn->is_bind = true;
     struct sockaddr_storage save_local;
 
     memset(&conn->remote_addr, 0, sizeof(conn->remote_addr));
@@ -899,6 +942,748 @@ conn_bind_accept(conn_t *conn)
     g_byte_array_set_size(conn->inbuf, 0);
     conn->state = CONN_RELAY;
 }
+
+/* ---------------------------------------------------------------- */
+/* HTTPS interception (MITM), when built with OpenSSL                */
+/* ---------------------------------------------------------------- */
+
+/*
+ * For CONNECT conns whose client starts a TLS handshake, terminate
+ * TLS on both sides in a dedicated relay thread: the browser (or
+ * other client) talks to a leaf certificate for the target host,
+ * signed by a per-user CA that proxydump generates on first use
+ * and installs into the CurrentUser Root store (no administrator
+ * rights).  The decrypted plaintext is relayed between the two TLS
+ * sessions and emitted as the captured payload, so HTTP requests
+ * (GET/POST/...) dissect in Wireshark exactly like a plaintext
+ * capture.  Non-TLS CONNECT conns are handed to the same relay
+ * thread and tunnelled opaquely.
+ */
+#ifdef HAVE_OPENSSL_MITM
+
+static X509 *mitm_ca_cert;
+static EVP_PKEY *mitm_ca_key;
+static SSL_CTX *mitm_upstream_ctx;
+static GHashTable *mitm_leaf_cache; /* host -> SSL_CTX (leaf) */
+static GMutex mitm_leaf_lock;
+static bool mitm_ready;
+
+static EVP_PKEY *
+mitm_make_rsa_key(void)
+{
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    EVP_PKEY *key = NULL;
+
+    if (kctx == NULL)
+        return NULL;
+    if (EVP_PKEY_keygen_init(kctx) > 0 &&
+        EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048) > 0)
+        EVP_PKEY_keygen(kctx, &key);
+    EVP_PKEY_CTX_free(kctx);
+    return key;
+}
+
+static void
+mitm_add_ext(X509 *cert, X509V3_CTX *ctx, int nid, const char *value)
+{
+    X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, ctx, nid, (char *)value);
+
+    if (ext != NULL) {
+        X509_add_ext(cert, ext, -1);
+        X509_EXTENSION_free(ext);
+    }
+}
+
+static X509 *
+mitm_make_cert(EVP_PKEY *subject_key, const char *cn, bool is_ca,
+               X509 *issuer_cert, EVP_PKEY *issuer_key,
+               const char *san_value, long days)
+{
+    X509 *cert = X509_new();
+    X509V3_CTX ext_ctx;
+    long serial;
+
+    if (cert == NULL)
+        return NULL;
+    X509_set_version(cert, 2);
+    serial = (long)(g_random_int() & 0x3fffffff) + 1;
+    if (ASN1_INTEGER_set(X509_get_serialNumber(cert), serial) != 1 ||
+        X509_gmtime_adj(X509_getm_notBefore(cert), 0) == NULL ||
+        X509_gmtime_adj(X509_getm_notAfter(cert), days * 86400L) == NULL ||
+        X509_set_pubkey(cert, subject_key) != 1 ||
+        X509_NAME_add_entry_by_txt((X509_NAME *)X509_get_subject_name(cert), "CN",
+                                   MBSTRING_ASC,
+                                   (const unsigned char *)cn, -1, -1, 0) != 1) {
+        X509_free(cert);
+        return NULL;
+    }
+    X509_set_issuer_name(cert,
+                         X509_get_subject_name(issuer_cert != NULL ? issuer_cert : cert));
+    X509V3_set_ctx(&ext_ctx, issuer_cert != NULL ? issuer_cert : cert,
+                   cert, NULL, NULL, 0);
+    mitm_add_ext(cert, &ext_ctx, NID_basic_constraints,
+                 is_ca ? "critical,CA:true,pathlen:0" : "critical,CA:false");
+    mitm_add_ext(cert, &ext_ctx, NID_key_usage,
+                 is_ca ? "critical,keyCertSign,cRLSign"
+                       : "critical,digitalSignature,keyEncipherment");
+    if (!is_ca) {
+        mitm_add_ext(cert, &ext_ctx, NID_ext_key_usage, "serverAuth");
+        if (san_value != NULL)
+            mitm_add_ext(cert, &ext_ctx, NID_subject_alt_name, san_value);
+    }
+    mitm_add_ext(cert, &ext_ctx, NID_subject_key_identifier, "hash");
+    mitm_add_ext(cert, &ext_ctx, NID_authority_key_identifier, "keyid");
+    if (X509_sign(cert, issuer_key, EVP_sha256()) == 0) {
+        X509_free(cert);
+        return NULL;
+    }
+    return cert;
+}
+
+#ifdef _WIN32
+static bool
+mitm_install_ca(X509 *cert)
+{
+    int der_len = i2d_X509(cert, NULL);
+    unsigned char *der, *p;
+    PCCERT_CONTEXT ctx;
+    HCERTSTORE store;
+    bool ok = false;
+
+    if (der_len <= 0)
+        return false;
+    der = g_try_malloc(der_len);
+    if (der == NULL)
+        return false;
+    p = der;
+    i2d_X509(cert, &p);
+
+    ctx = CertCreateCertificateContext(X509_ASN_ENCODING, der, der_len);
+    if (ctx != NULL) {
+        store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, X509_ASN_ENCODING, 0,
+                              CERT_SYSTEM_STORE_CURRENT_USER, L"Root");
+        if (store != NULL) {
+            ok = CertAddCertificateContextToStore(store, ctx,
+                                                  CERT_STORE_ADD_REPLACE_EXISTING,
+                                                  NULL) != 0;
+            CertCloseStore(store, 0);
+        }
+        CertFreeCertificateContext(ctx);
+    }
+    g_free(der);
+    return ok;
+}
+#else
+static bool
+mitm_install_ca(X509 *cert)
+{
+    (void)cert;
+    return false;
+}
+#endif
+
+static bool
+mitm_init(void)
+{
+    char *dir, *crt_path, *key_path;
+    FILE *f;
+
+    if (mitm_ready)
+        return true;
+
+    dir = g_build_filename(g_get_user_data_dir(), "Wireshark",
+                           "proxydump-ca", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    crt_path = g_build_filename(dir, "ca.crt", NULL);
+    key_path = g_build_filename(dir, "ca.key", NULL);
+
+    f = fopen(crt_path, "r");
+    if (f != NULL) {
+        mitm_ca_cert = PEM_read_X509(f, NULL, NULL, NULL);
+        fclose(f);
+    }
+    f = fopen(key_path, "r");
+    if (f != NULL) {
+        mitm_ca_key = PEM_read_PrivateKey(f, NULL, NULL, NULL);
+        fclose(f);
+    }
+
+    if (mitm_ca_cert == NULL || mitm_ca_key == NULL) {
+        if (mitm_ca_cert != NULL) {
+            X509_free(mitm_ca_cert);
+            mitm_ca_cert = NULL;
+        }
+        if (mitm_ca_key != NULL) {
+            EVP_PKEY_free(mitm_ca_key);
+            mitm_ca_key = NULL;
+        }
+        mitm_ca_key = mitm_make_rsa_key();
+        if (mitm_ca_key != NULL)
+            mitm_ca_cert = mitm_make_cert(mitm_ca_key,
+                                          "Wireshark proxydump MITM CA",
+                                          true, NULL, mitm_ca_key, NULL,
+                                          3650);
+        if (mitm_ca_cert == NULL) {
+            ws_warning("Can't create MITM CA keys; HTTPS interception disabled");
+            g_free(dir);
+            g_free(crt_path);
+            g_free(key_path);
+            return false;
+        }
+        f = fopen(crt_path, "wb");
+        if (f != NULL) {
+            PEM_write_X509(f, mitm_ca_cert);
+            fclose(f);
+        }
+        f = fopen(key_path, "wb");
+        if (f != NULL) {
+            PEM_write_PrivateKey(f, mitm_ca_key, NULL, NULL, 0, NULL, NULL);
+            fclose(f);
+        }
+        ws_debug("Generated MITM CA in %s", dir);
+    }
+
+    if (!mitm_install_ca(mitm_ca_cert)) {
+        ws_warning("Can't install MITM CA into the per-user Root store; "
+                   "HTTPS interception disabled (CA saved in %s)", dir);
+        g_free(dir);
+        g_free(crt_path);
+        g_free(key_path);
+        return false;
+    }
+
+    mitm_upstream_ctx = SSL_CTX_new(TLS_client_method());
+    if (mitm_upstream_ctx == NULL) {
+        g_free(dir);
+        g_free(crt_path);
+        g_free(key_path);
+        return false;
+    }
+    SSL_CTX_set_verify(mitm_upstream_ctx, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_default_verify_paths(mitm_upstream_ctx);
+    SSL_CTX_set_min_proto_version(mitm_upstream_ctx, TLS1_2_VERSION);
+#ifdef _WIN32
+    /* OpenSSL's default verify paths may not be populated in every
+     * build environment; the Windows trust store always is.  Load
+     * the machine and user Root stores into the verify store. */
+    {
+        static const DWORD store_flags[] = {
+            CERT_SYSTEM_STORE_LOCAL_MACHINE,
+            CERT_SYSTEM_STORE_CURRENT_USER,
+        };
+        X509_STORE *store = SSL_CTX_get_cert_store(mitm_upstream_ctx);
+        unsigned loaded = 0;
+        unsigned s;
+
+        for (s = 0; s < G_N_ELEMENTS(store_flags); s++) {
+            HCERTSTORE win_store = CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W, X509_ASN_ENCODING, 0,
+                store_flags[s], L"Root");
+            PCCERT_CONTEXT cert_ctx = NULL;
+
+            if (win_store == NULL)
+                continue;
+            while ((cert_ctx = CertEnumCertificatesInStore(win_store,
+                                                            cert_ctx)) != NULL) {
+                const unsigned char *p = cert_ctx->pbCertEncoded;
+                X509 *x = d2i_X509(NULL, &p, cert_ctx->cbCertEncoded);
+
+                if (x != NULL) {
+                    if (X509_STORE_add_cert(store, x) == 1)
+                        loaded++;
+                    X509_free(x);
+                }
+            }
+            CertCloseStore(win_store, 0);
+        }
+        ws_debug("Loaded %u CA certificates from the Windows Root stores",
+                 loaded);
+    }
+#endif
+
+    mitm_leaf_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                            (GDestroyNotify)SSL_CTX_free);
+    mitm_ready = true;
+    ws_debug("MITM ready, CA in %s", dir);
+    g_free(dir);
+    g_free(crt_path);
+    g_free(key_path);
+    return true;
+}
+
+static int
+mitm_alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                 const unsigned char *in, unsigned int inlen, void *arg)
+{
+    static const char want[] = "http/1.1";
+    const unsigned char *p = in;
+
+    (void)ssl;
+    (void)arg;
+    while (p < in + inlen) {
+        unsigned int len = *p++;
+
+        if (p + len > in + inlen)
+            break;
+        if (len == sizeof(want) - 1 && memcmp(p, want, len) == 0) {
+            *out = (const unsigned char *)want;
+            *outlen = len;
+            return SSL_TLSEXT_ERR_OK;
+        }
+        p += len;
+    }
+    return SSL_TLSEXT_ERR_NOACK;
+}
+
+static SSL_CTX *
+mitm_leaf_ctx(const char *host)
+{
+    SSL_CTX *ctx;
+    EVP_PKEY *key = NULL;
+    X509 *cert = NULL;
+    struct in_addr addr4;
+    struct in6_addr addr6;
+    bool is_ip;
+    char *san;
+
+    g_mutex_lock(&mitm_leaf_lock);
+    ctx = g_hash_table_lookup(mitm_leaf_cache, host);
+    if (ctx != NULL) {
+        g_mutex_unlock(&mitm_leaf_lock);
+        return ctx;
+    }
+
+    is_ip = inet_pton(AF_INET, host, &addr4) == 1 ||
+            inet_pton(AF_INET6, host, &addr6) == 1;
+    san = g_strdup_printf("%s:%s", is_ip ? "IP" : "DNS", host);
+    key = mitm_make_rsa_key();
+    if (key != NULL)
+        cert = mitm_make_cert(key, host, false, mitm_ca_cert, mitm_ca_key,
+                              san, 398);
+    g_free(san);
+
+    ctx = NULL;
+    if (cert != NULL && key != NULL) {
+        ctx = SSL_CTX_new(TLS_server_method());
+        if (ctx != NULL &&
+            (SSL_CTX_use_certificate(ctx, cert) != 1 ||
+             SSL_CTX_use_PrivateKey(ctx, key) != 1)) {
+            SSL_CTX_free(ctx);
+            ctx = NULL;
+        } else if (ctx != NULL) {
+            SSL_CTX_set_alpn_select_cb(ctx, mitm_alpn_select, NULL);
+        }
+    }
+    if (cert != NULL)
+        X509_free(cert);
+    if (key != NULL)
+        EVP_PKEY_free(key);
+
+    if (ctx != NULL)
+        g_hash_table_insert(mitm_leaf_cache, g_strdup(host), ctx);
+    g_mutex_unlock(&mitm_leaf_lock);
+    return ctx;
+}
+
+typedef struct {
+    conn_t         *conn;
+    SSL            *src_ssl; /* NULL for raw socket relay */
+    SSL            *dst_ssl;
+    GMutex         *src_lock; /* serialises access to each SSL object */
+    GMutex         *dst_lock;
+    socket_handle_t src_sock;
+    socket_handle_t dst_sock;
+    bool            from_client;
+} mitm_pump_t;
+
+static gpointer
+mitm_pump(gpointer data)
+{
+    mitm_pump_t *pump = data;
+    uint8_t buf[16384];
+
+    for (;;) {
+        int n, off, w, err;
+
+        if (pump->src_ssl != NULL) {
+            g_mutex_lock(pump->src_lock);
+            n = SSL_read(pump->src_ssl, buf, sizeof(buf));
+            err = (n <= 0) ? SSL_get_error(pump->src_ssl, n) : SSL_ERROR_NONE;
+            g_mutex_unlock(pump->src_lock);
+            if (n <= 0) {
+                if (err == SSL_ERROR_WANT_READ ||
+                    err == SSL_ERROR_WANT_WRITE)
+                    continue;
+                ws_debug("Relay pump read end from_client=%d n=%d err=%d %s",
+                         pump->from_client, n, err,
+                         ERR_reason_error_string(ERR_get_error()));
+                break;
+            }
+        } else {
+            n = (int)recv(pump->src_sock, (char *)buf, sizeof(buf), 0);
+            if (n <= 0)
+                break;
+        }
+
+        emit_payload(pump->conn, pump->from_client, buf, (uint32_t)n);
+
+        off = 0;
+        while (off < n) {
+            if (pump->dst_ssl != NULL) {
+                g_mutex_lock(pump->dst_lock);
+                w = SSL_write(pump->dst_ssl, buf + off, n - off);
+                err = (w <= 0) ? SSL_get_error(pump->dst_ssl, w)
+                               : SSL_ERROR_NONE;
+                g_mutex_unlock(pump->dst_lock);
+                if (w <= 0) {
+                    if (err == SSL_ERROR_WANT_READ ||
+                        err == SSL_ERROR_WANT_WRITE)
+                        continue;
+                    ws_debug("Relay pump write end from_client=%d w=%d err=%d %s",
+                             pump->from_client, w, err,
+                             ERR_reason_error_string(ERR_get_error()));
+                    return NULL;
+                }
+            } else {
+                w = (int)send(pump->dst_sock, (const char *)buf + off,
+                              n - off, 0);
+                if (w <= 0)
+                    return NULL;
+            }
+            off += w;
+        }
+    }
+    return NULL;
+}
+
+static void
+conn_emit_teardown(conn_t *conn)
+{
+    emit_client_data(conn, TCP_FIN | TCP_ACK, NULL, 0);
+    conn->client_seq += 1;
+    emit_server_data(conn, TCP_ACK, NULL, 0);
+    emit_server_data(conn, TCP_FIN | TCP_ACK, NULL, 0);
+    conn->server_seq += 1;
+    emit_client_data(conn, TCP_ACK, NULL, 0);
+}
+
+static void
+wake_socket(socket_handle_t sock)
+{
+#ifdef _WIN32
+    shutdown(sock, SD_BOTH);
+#else
+    shutdown(sock, SHUT_RDWR);
+#endif
+}
+
+/*
+ * Single-threaded relay loop for an established MITM connection.
+ * Both SSL objects are touched only from this thread, using
+ * non-blocking sockets driven by select() plus SSL_pending():
+ * WANT_READ/WANT_WRITE simply retry on the next iteration.  (Two
+ * pump threads sharing each SSL object, and socket timeouts firing
+ * mid-record, both corrupt the TLS state machine.)
+ */
+static void
+conn_mitm_loop(conn_t *conn, SSL *client_ssl, SSL *upstream_ssl)
+{
+    GByteArray *pq_c2s = g_byte_array_new(); /* plaintext, client -> server */
+    GByteArray *pq_s2c = g_byte_array_new(); /* plaintext, server -> client */
+    gsize pq_c2s_off = 0, pq_s2c_off = 0;
+    bool c2s_eof = false, s2c_eof = false;
+    bool upstream_shutdown_sent = false, client_shutdown_sent = false;
+    uint8_t buf[16384];
+
+    set_nonblocking(conn->client_sock);
+    set_nonblocking(conn->upstream_sock);
+    SSL_set_mode(client_ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
+    SSL_set_mode(upstream_ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
+
+    while (!(c2s_eof && s2c_eof)) {
+        fd_set read_set, write_set;
+        struct timeval tv;
+        socket_handle_t highest = conn->client_sock;
+        int sel;
+
+        if (conn->upstream_sock > highest)
+            highest = conn->upstream_sock;
+
+        FD_ZERO(&read_set);
+        FD_ZERO(&write_set);
+        if (!c2s_eof && pq_c2s->len - pq_c2s_off == 0)
+            FD_SET(conn->client_sock, &read_set);
+        if (!s2c_eof && pq_s2c->len - pq_s2c_off == 0)
+            FD_SET(conn->upstream_sock, &read_set);
+        if (pq_s2c->len - pq_s2c_off > 0)
+            FD_SET(conn->client_sock, &write_set);
+        if (pq_c2s->len - pq_c2s_off > 0)
+            FD_SET(conn->upstream_sock, &write_set);
+
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;
+#ifdef _WIN32
+        sel = select(0, &read_set, &write_set, NULL, &tv);
+#else
+        sel = select((int)highest + 1, &read_set, &write_set, NULL, &tv);
+#endif
+        if (sel < 0) {
+            if (sock_would_block() || errno == EINTR)
+                continue;
+            break;
+        }
+
+        /* Read newly available plaintext from the client. */
+        if (!c2s_eof && (SSL_pending(client_ssl) > 0 ||
+                         FD_ISSET(conn->client_sock, &read_set))) {
+            int n = SSL_read(client_ssl, buf, sizeof(buf));
+
+            if (n > 0) {
+                emit_payload(conn, true, buf, (uint32_t)n);
+                queue_bytes(pq_c2s, &pq_c2s_off, buf, (gsize)n);
+            } else {
+                int err = SSL_get_error(client_ssl, n);
+
+                if (err != SSL_ERROR_WANT_READ &&
+                    err != SSL_ERROR_WANT_WRITE) {
+                    ws_debug("MITM client read ended: %s",
+                             ERR_reason_error_string(ERR_get_error()));
+                    c2s_eof = true;
+                }
+            }
+        }
+
+        /* Read newly available plaintext from the server. */
+        if (!s2c_eof && (SSL_pending(upstream_ssl) > 0 ||
+                         FD_ISSET(conn->upstream_sock, &read_set))) {
+            int n = SSL_read(upstream_ssl, buf, sizeof(buf));
+
+            if (n > 0) {
+                emit_payload(conn, false, buf, (uint32_t)n);
+                queue_bytes(pq_s2c, &pq_s2c_off, buf, (gsize)n);
+            } else {
+                int err = SSL_get_error(upstream_ssl, n);
+
+                if (err != SSL_ERROR_WANT_READ &&
+                    err != SSL_ERROR_WANT_WRITE) {
+                    ws_debug("MITM server read ended: %s",
+                             ERR_reason_error_string(ERR_get_error()));
+                    s2c_eof = true;
+                }
+            }
+        }
+
+        /* Forward queued plaintext to the server. */
+        while (!c2s_eof && pq_c2s->len - pq_c2s_off > 0) {
+            int w = SSL_write(upstream_ssl, pq_c2s->data + pq_c2s_off,
+                              (int)(pq_c2s->len - pq_c2s_off));
+
+            if (w > 0) {
+                pq_c2s_off += (gsize)w;
+                if (pq_c2s_off == pq_c2s->len) {
+                    g_byte_array_set_size(pq_c2s, 0);
+                    pq_c2s_off = 0;
+                }
+                continue;
+            }
+            {
+                int err = SSL_get_error(upstream_ssl, w);
+
+                if (err == SSL_ERROR_WANT_READ ||
+                    err == SSL_ERROR_WANT_WRITE)
+                    break;
+                ws_debug("MITM write to server ended: %s",
+                         ERR_reason_error_string(ERR_get_error()));
+                c2s_eof = true;
+                break;
+            }
+        }
+
+        /* Forward queued plaintext to the client. */
+        while (!s2c_eof && pq_s2c->len - pq_s2c_off > 0) {
+            int w = SSL_write(client_ssl, pq_s2c->data + pq_s2c_off,
+                              (int)(pq_s2c->len - pq_s2c_off));
+
+            if (w > 0) {
+                pq_s2c_off += (gsize)w;
+                if (pq_s2c_off == pq_s2c->len) {
+                    g_byte_array_set_size(pq_s2c, 0);
+                    pq_s2c_off = 0;
+                }
+                continue;
+            }
+            {
+                int err = SSL_get_error(client_ssl, w);
+
+                if (err == SSL_ERROR_WANT_READ ||
+                    err == SSL_ERROR_WANT_WRITE)
+                    break;
+                ws_debug("MITM write to client ended: %s",
+                         ERR_reason_error_string(ERR_get_error()));
+                s2c_eof = true;
+                break;
+            }
+        }
+
+        /* Propagate half-close once the queues have drained. */
+        if (c2s_eof && pq_c2s->len - pq_c2s_off == 0 &&
+            !upstream_shutdown_sent) {
+            SSL_shutdown(upstream_ssl);
+            upstream_shutdown_sent = true;
+        }
+        if (s2c_eof && pq_s2c->len - pq_s2c_off == 0 &&
+            !client_shutdown_sent) {
+            SSL_shutdown(client_ssl);
+            client_shutdown_sent = true;
+        }
+    }
+
+    g_byte_array_free(pq_c2s, true);
+    g_byte_array_free(pq_s2c, true);
+}
+
+/*
+ * Relay thread for one CONNECT connection handed off from the main
+ * loop.  Owns the conn and frees it with conn_free() at the end.
+ */
+static gpointer
+conn_relay_thread(gpointer data)
+{
+    conn_t *conn = data;
+    SSL *client_ssl = NULL, *upstream_ssl = NULL;
+    bool use_mitm = false;
+    uint8_t peek = 0;
+    int have_peek = 0;
+    mitm_pump_t pump_c2s, pump_s2c;
+    GThread *t1, *t2;
+
+    set_blocking(conn->client_sock);
+    set_blocking(conn->upstream_sock);
+    flush_queue(conn->client_sock, conn->to_client, &conn->to_client_off);
+    flush_queue(conn->upstream_sock, conn->to_upstream,
+                &conn->to_upstream_off);
+
+    /* Peek at the first client byte (briefly): a TLS ClientHello
+     * starts with record type 0x16.  On timeout, relay raw so that
+     * server-first protocols (SMTP, FTP banners) still work. */
+    {
+        fd_set read_set;
+        struct timeval tv;
+        int sel;
+
+        FD_ZERO(&read_set);
+        FD_SET(conn->client_sock, &read_set);
+        tv.tv_sec = 0;
+        tv.tv_usec = 500000;
+#ifdef _WIN32
+        sel = select(0, &read_set, NULL, NULL, &tv);
+#else
+        sel = select((int)conn->client_sock + 1, &read_set, NULL, NULL, &tv);
+#endif
+        if (sel > 0 && FD_ISSET(conn->client_sock, &read_set) &&
+            recv(conn->client_sock, (char *)&peek, 1, MSG_PEEK) == 1)
+            have_peek = 1;
+    }
+
+    if (mitm_ready && !conn->mitm_disabled && have_peek && peek == 0x16 &&
+        conn->target_host[0] != '\0') {
+        SSL_CTX *leaf = mitm_leaf_ctx(conn->target_host);
+
+        if (leaf != NULL) {
+            static const unsigned char alpn[] =
+                { 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+            struct in_addr addr4;
+            struct in6_addr addr6;
+            bool is_ip = inet_pton(AF_INET, conn->target_host, &addr4) == 1 ||
+                         inet_pton(AF_INET6, conn->target_host, &addr6) == 1;
+            char errbuf[256];
+
+            client_ssl = SSL_new(leaf);
+            upstream_ssl = SSL_new(mitm_upstream_ctx);
+            if (client_ssl != NULL && upstream_ssl != NULL) {
+                SSL_set_fd(client_ssl, (int)(uintptr_t)conn->client_sock);
+                SSL_set_fd(upstream_ssl, (int)(uintptr_t)conn->upstream_sock);
+                if (!is_ip)
+                    SSL_set_tlsext_host_name(upstream_ssl, conn->target_host);
+                SSL_set_alpn_protos(upstream_ssl, alpn, sizeof(alpn));
+
+                {
+                    int accept_rc = SSL_accept(client_ssl);
+                    int connect_rc = (accept_rc == 1) ?
+                        SSL_connect(upstream_ssl) : 0;
+
+                    if (accept_rc == 1 && connect_rc == 1) {
+                        use_mitm = true;
+                    } else {
+                        ERR_error_string_n(ERR_get_error(), errbuf,
+                                           sizeof(errbuf));
+                        ws_debug("MITM handshake with %s failed: %s",
+                                 conn->target_host, errbuf);
+                    }
+                }
+            }
+            if (!use_mitm) {
+                /* ClientHello bytes are consumed; cannot fall back. */
+                if (client_ssl != NULL)
+                    SSL_free(client_ssl);
+                if (upstream_ssl != NULL)
+                    SSL_free(upstream_ssl);
+                conn_emit_teardown(conn);
+                conn_free(conn);
+                return NULL;
+            }
+        }
+    }
+
+    if (use_mitm) {
+        conn_mitm_loop(conn, client_ssl, upstream_ssl);
+        SSL_free(client_ssl);
+        SSL_free(upstream_ssl);
+    } else {
+        /* Raw relay in two pump threads (non-TLS connections). */
+        pump_c2s.conn = conn;
+        pump_c2s.src_ssl = NULL;
+        pump_c2s.dst_ssl = NULL;
+        pump_c2s.src_lock = NULL;
+        pump_c2s.dst_lock = NULL;
+        pump_c2s.src_sock = conn->client_sock;
+        pump_c2s.dst_sock = conn->upstream_sock;
+        pump_c2s.from_client = true;
+
+        pump_s2c.conn = conn;
+        pump_s2c.src_ssl = NULL;
+        pump_s2c.dst_ssl = NULL;
+        pump_s2c.src_lock = NULL;
+        pump_s2c.dst_lock = NULL;
+        pump_s2c.src_sock = conn->upstream_sock;
+        pump_s2c.dst_sock = conn->client_sock;
+        pump_s2c.from_client = false;
+
+        t1 = g_thread_new("proxydump-relay-c2s", mitm_pump, &pump_c2s);
+        t2 = g_thread_new("proxydump-relay-s2c", mitm_pump, &pump_s2c);
+        if (t1 != NULL && t2 != NULL) {
+            g_thread_join(t1);
+            wake_socket(conn->upstream_sock);
+            g_thread_join(t2);
+        } else if (t1 != NULL) {
+            mitm_pump(&pump_s2c);
+            g_thread_join(t1);
+        } else if (t2 != NULL) {
+            mitm_pump(&pump_c2s);
+            wake_socket(conn->upstream_sock);
+            g_thread_join(t2);
+        } else {
+            mitm_pump(&pump_c2s);
+            wake_socket(conn->upstream_sock);
+            mitm_pump(&pump_s2c);
+        }
+    }
+    conn_emit_teardown(conn);
+    conn_free(conn);
+    return NULL;
+}
+
+#endif /* HAVE_OPENSSL_MITM */
 
 /* Resolve host (either an IP literal handled by the caller, or a
  * name) and port into conn->remote_addr.  Returns false on failure.
@@ -1359,8 +2144,12 @@ conn_parse_handshake(conn_t *conn)
                                 }
                                 *colon = '\0';
                                 if (*endptr == '\0' && pnum > 0 && pnum < 65536 &&
-                                    resolve_target(conn, h, (uint16_t)pnum))
+                                    resolve_target(conn, h, (uint16_t)pnum)) {
                                     ok = true;
+                                    g_strlcpy(conn->target_host, h,
+                                              sizeof(conn->target_host));
+                                    conn->target_port = (uint16_t)pnum;
+                                }
                             }
                         } else if (method_end != NULL &&
                                    g_ascii_strncasecmp(hostport, "http://", 7) == 0) {
@@ -1418,6 +2207,9 @@ conn_parse_handshake(conn_t *conn)
                                 resolve_target(conn, h, (uint16_t)pnum)) {
                                 ok = true;
                                 rewrite_http = true;
+                                g_strlcpy(conn->target_host, h,
+                                          sizeof(conn->target_host));
+                                conn->target_port = (uint16_t)pnum;
                             }
                         }
                     }
@@ -1563,6 +2355,9 @@ conn_parse_handshake(conn_t *conn)
         }
         return true;
     }
+
+    g_strlcpy(conn->target_host, host, sizeof(conn->target_host));
+    conn->target_port = port;
 
     if (!resolve_target(conn, host, port)) {
         conn->state = CONN_FAILED;
@@ -2026,7 +2821,7 @@ conn_on_readable(conn_t *conn, bool from_client)
 
 static void
 run_proxy(const char *fifo, const char *bind_addr, uint16_t port,
-          bool set_system_proxy)
+          bool set_system_proxy, bool use_mitm)
 {
     socket_handle_t listener = INVALID_SOCKET;
     GList *conns = NULL;
@@ -2071,6 +2866,19 @@ run_proxy(const char *fifo, const char *bind_addr, uint16_t port,
         ws_warning("Could not set the Windows per-user proxy; applications must be configured to use %s:%u manually",
                    bind_addr, (unsigned)port);
     }
+
+#ifdef HAVE_OPENSSL_MITM
+    bool mitm_enabled = use_mitm && mitm_init();
+
+    if (use_mitm && !mitm_enabled)
+        ws_warning("HTTPS interception unavailable; TLS will be tunnelled encrypted");
+#else
+    bool mitm_enabled = false;
+
+    (void)mitm_enabled;
+    if (use_mitm)
+        ws_debug("MITM not compiled in (OpenSSL not found); TLS tunnelled encrypted");
+#endif
 
     while (!extcap_end_application) {
         fd_set read_set, write_set;
@@ -2169,6 +2977,26 @@ run_proxy(const char *fifo, const char *bind_addr, uint16_t port,
                 conn_finish_connect(conn);
             }
 
+#ifdef HAVE_OPENSSL_MITM
+            /* Hand CONNECT conns to a relay thread (raw or MITM). */
+            if (!conn->dead && mitm_enabled && !conn->is_bind &&
+                !conn->handoff_failed && conn->state == CONN_RELAY &&
+                queue_pending(conn->to_upstream,
+                              conn->to_upstream_off) == 0) {
+                GThread *thr = g_thread_new("proxydump-conn",
+                                            conn_relay_thread, conn);
+
+                if (thr != NULL) {
+                    g_thread_unref(thr);
+                    conns = g_list_remove(conns, conn);
+                    conn->handed_off = true;
+                    continue;
+                }
+                conn->handoff_failed = true;
+                ws_warning("Can't start relay thread; continuing with plain relay");
+            }
+#endif
+
             if (!conn->dead && conn->state == CONN_BIND_WAIT &&
                 conn->bind_sock != INVALID_SOCKET &&
                 FD_ISSET(conn->bind_sock, &read_set))
@@ -2231,6 +3059,7 @@ int main(int argc, char *argv[])
     uint16_t port = 0;
     char *bind_addr = NULL;
     bool set_system_proxy = true;
+    bool no_mitm = false;
     extcap_parameters *extcap_conf = g_new0(extcap_parameters, 1);
     char *help_header;
 
@@ -2274,6 +3103,7 @@ int main(int argc, char *argv[])
     extcap_help_add_option(extcap_conf, "--port <port>", "loopback proxy listen port");
     extcap_help_add_option(extcap_conf, "--bind <address>", "address to listen on (default loopback)");
     extcap_help_add_option(extcap_conf, "--no-system-proxy", "do not change the per-user Windows proxy settings while capturing");
+    extcap_help_add_option(extcap_conf, "--no-mitm", "do not intercept HTTPS (tunnel TLS opaquely)");
 
     if (argc == 1) {
         help(extcap_conf);
@@ -2303,6 +3133,9 @@ int main(int argc, char *argv[])
             break;
         case OPT_NO_SYSTEM_PROXY:
             set_system_proxy = false;
+            break;
+        case OPT_NO_MITM:
+            no_mitm = true;
             break;
         case ':':
             ws_warning("Option '%s' requires an argument", argv[ws_optind - 1]);
@@ -2356,7 +3189,7 @@ int main(int argc, char *argv[])
         run_proxy(extcap_conf->fifo,
                   bind_addr != NULL ? bind_addr : PROXYDUMP_DEFAULT_BIND,
                   port != 0 ? port : PROXYDUMP_DEFAULT_PORT,
-                  set_system_proxy);
+                  set_system_proxy, !no_mitm);
         ws_cleanup_sockets();
         ret = EXIT_SUCCESS;
     }

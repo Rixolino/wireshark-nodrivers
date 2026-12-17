@@ -339,7 +339,7 @@ if(BUILD_proxydump)
 	)
 	if(WIN32)
 		# InternetSetOption(), used to notify a system proxy change.
-		list(APPEND proxydump_LIBS wininet)
+		list(APPEND proxydump_LIBS wininet crypt32)
 	endif()
 	set(proxydump_FILES
 		proxydump.c
@@ -349,6 +349,12 @@ if(BUILD_proxydump)
 	add_executable(proxydump ${proxydump_FILES})
 	set_extcap_executable_properties(proxydump)
 	target_link_libraries(proxydump ${proxydump_LIBS})
+	# Optional HTTPS interception (MITM) using OpenSSL, when available.
+	find_package(OpenSSL)
+	if(OPENSSL_FOUND)
+		target_link_libraries(proxydump OpenSSL::SSL OpenSSL::Crypto)
+		target_compile_definitions(proxydump PRIVATE HAVE_OPENSSL_MITM=1)
+	endif()
 	install(TARGETS proxydump RUNTIME DESTINATION ${EXTCAP_INSTALL_LIBDIR})
 	add_dependencies(extcaps proxydump)
 endif()

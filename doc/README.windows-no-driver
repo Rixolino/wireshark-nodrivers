@@ -52,9 +52,18 @@ no traffic of applications that ignore proxy settings).  TCP
 CONNECT (any protocol over TCP: TLS, SSH, ...), SOCKS5 BIND
 (inbound TCP connections, e.g. active FTP) and SOCKS5 UDP
 ASSOCIATE (UDP: DNS, QUIC/HTTP3, DTLS, ...) are supported.
-Payloads inside TLS/QUIC stay encrypted on the
-wire - use the application's own keylog file if you need the
-plaintext.  If you need everything on an interface, Npcap is the
+HTTPS over TCP is intercepted by default (MITM, when built with
+OpenSSL): proxydump generates a per-user CA on first use
+(%LOCALAPPDATA%\Wireshark\proxydump-ca), installs it into the
+CurrentUser Root store, and terminates TLS with per-host leaf
+certificates, so decrypted HTTP requests (GET/POST/...) dissect
+in Wireshark with no browser configuration and no keylog file.
+Intercepted connections are downgraded to HTTP/1.1, STARTTLS
+upgrades are not intercepted (they stay opaque tunnels), and
+applications with certificate pinning may refuse the connection.
+Use the "Don't decrypt HTTPS (no MITM)" interface option to
+tunnel TLS opaquely instead.  Payloads inside QUIC (UDP) stay
+encrypted.  If you need everything on an interface, Npcap is the
 supported solution.
 
 
